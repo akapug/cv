@@ -19,15 +19,15 @@ is just:
 
 Because the IR sits in the middle, you don't need an N×N matrix of converters — you need
 N parsers and a handful of emitters. **17 harnesses can be parsed** _into_ the IR
-([harnesses](harnesses.md)); of those, **13 can also be conversion _targets_** that the IR
+([harnesses](harnesses.md)); of those, **14 can also be conversion _targets_** that the IR
 can be emitted back _out_ to. Any emit-capable target can receive a session that originated
-in *any* of the 17, so the practical conversion space is "17 sources × 13 targets". 🔮
+in *any* of the 17, so the practical conversion space is "17 sources × 14 targets". 🔮
 
 The IR itself is defined in `crates/cv-core/src/ir.rs`; the emit side lives in
 `crates/cv-core/src/emit.rs`. For the broader picture of how parsers and emitters fit
 together, see [architecture](architecture.md).
 
-## The 13 emit targets
+## The 14 emit targets
 
 These are the harnesses `emit()` can currently write — the authoritative list is
 `supported_targets()` in `emit.rs`:
@@ -47,8 +47,9 @@ These are the harnesses `emit()` can currently write — the authoritative list 
 | Roo Code | `roo` | Cline-format per-task dir |
 | Continue | `continue` | `~/.continue/sessions` JSON |
 | Qwen Code | `qwen` | reuses Gemini's `ConversationRecord` emitter |
+| Cursor | `cursor` | `composerData:` + `bubbleId:` rows in `globalStorage/state.vscdb` *(requires the `sqlite` build feature)* |
 
-> The other four parseable harnesses — **Cursor**, **Goose**, the **Claude desktop app**,
+> The other three parseable harnesses — **Goose**, the **Claude desktop app**,
 > and the **ChatGPT desktop app** — are parse-only. You can read, search, and convert
 > *away* from them, but they aren't conversion targets yet (their on-disk stores are
 > harder to write back safely). Asking to emit to one gives a clear "not supported yet"

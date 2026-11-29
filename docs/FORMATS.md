@@ -97,7 +97,10 @@ decouples them via a unified IR.
 
 ## Cursor IDE — `~/Library/Application Support/Cursor/User/` (mac; `%APPDATA%/Cursor/User` Win; `$XDG_CONFIG_HOME/Cursor/User` Linux)
 
-- VS Code-derived; SQLite `state.vscdb` (`ItemTable` + `cursorDiskKV`; JSON values, TEXT or BLOB). Open READ-ONLY.
+- VS Code-derived; SQLite `state.vscdb` (`ItemTable` + `cursorDiskKV`; JSON values, TEXT or BLOB). Reads open READ-ONLY;
+  **emit writes** the newer `fullConversationHeadersOnly` + `bubbleId:` shape into `globalStorage/state.vscdb`
+  (`INSERT OR REPLACE` into `cursorDiskKV`, table created `IF NOT EXISTS`) and best-effort links the composer into a
+  matching `workspaceStorage/<hash>/` `composer.composerData.allComposers` entry for cwd.
 - **Global content:** `globalStorage/state.vscdb` → `cursorDiskKV`: `composerData:<id>` (one thread; metadata +
   either inline `conversation[]` (older `_v`) or `fullConversationHeadersOnly[]` pointers (newer)), and
   `bubbleId:<composerId>:<bubbleId>` (one message: `type` 1=user/2=assistant, `text`, `richText` Lexical,

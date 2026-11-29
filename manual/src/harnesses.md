@@ -33,7 +33,7 @@ All paths are the real ones the adapters look at. `~` is your home dir; `<AppSup
 | **Roo Code** | `<AppSupport>/<Editor>/User/globalStorage/rooveterinaryinc.roo-cline\|roo-code/tasks/<taskId>/` | ✓ | ✓ | A **Cline fork** — identical per-task layout, different namespace. Also `~/.roo/tasks/`. Reuses the Cline parser/emitter, tagged `Harness::Roo`. |
 | **Continue (continue.dev)** | `~/.continue/sessions/<sid>.json` | ✓ | ✓ | `$CONTINUE_GLOBAL_DIR` overrides. `sessions.json` index + per-session file. OpenAI-shaped messages; cwd = `workspaceDirectory`. |
 | **Qwen Code** | `~/.qwen/tmp/<projectHash>/chats/session-*.json\|jsonl` | ✓ | ✓ | A **gemini-cli fork** — byte-identical format, just rooted at `~/.qwen`. Delegates to the Gemini parser, re-tagged `Harness::Qwen`. **Sub-agents** dir-nested like Gemini. |
-| **Cursor IDE** | `<AppSupport>/Cursor/User/globalStorage/state.vscdb` (**SQLite**) | ✓ | — | Closed-source, opened read-only. Global DB holds `composerData:`/`bubbleId:` rows; per-workspace DB links composers → cwd. Schema churns (`_v` 1..=10+). |
+| **Cursor IDE** | `<AppSupport>/Cursor/User/globalStorage/state.vscdb` (**SQLite**) | ✓ | ✓ | Closed-source. Global DB holds `composerData:`/`bubbleId:` rows; per-workspace DB links composers → cwd. Schema churns (`_v` 1..=10+). Emit writes the newer headers-only shape and best-effort links the composer into a matching workspace. |
 | **Goose (Block)** | `<AppSupport>/Block.block.goose/sessions/sessions.db` (**SQLite**) | ✓ | — | `$GOOSE_PATH_ROOT`/`$XDG_DATA_HOME` override. Modern `sessions.db` + **legacy** per-session `<name>.jsonl`. MCP-style tool content; read-only, PRAGMA-probed. |
 | **Claude app** | `<AppSupport>/Claude/` | ✓\* | — | **Detected, not readable.** Transcripts are **server-side** (claude.ai); local store holds only auth/UI state. `claude-code-sessions/*.json` are stubs pointing at `~/.claude/projects/` (handled by Claude Code). |
 | **ChatGPT app** | `<AppSupport>/com.openai.chat/conversations-v3-<acct>/<uuid>.data` | ✓\* | — | **Detected, not readable.** History *is* local but **encrypted at rest** with an app-held key (not in a readable Keychain). We count conversations but can't decrypt. |
@@ -41,10 +41,10 @@ All paths are the real ones the adapters look at. `~` is your home dir; `<AppSup
 `✓` = supported · `—` = not supported · `✓\*` = installation is detected (`storage_root`) but
 `discover()` returns empty, for the reasons in the notes.
 
-**13 harnesses are emit-capable** (conversion targets): Claude Code, Codex, Grok, OpenCode, OpenClaw,
-Gemini, Hermes, Kimi, LM Studio, Cline, Roo, Continue, Qwen.
+**14 harnesses are emit-capable** (conversion targets): Claude Code, Codex, Grok, OpenCode, OpenClaw,
+Gemini, Hermes, Kimi, LM Studio, Cline, Roo, Continue, Qwen, Cursor.
 
-**4 are parse-only**: Cursor and Goose (closed-source / read-only stores we deliberately don't write
+**3 are parse-only**: Goose (a closed-source / read-only store we deliberately don't write
 back to), plus the two desktop apps below.
 
 ## Sub-agents

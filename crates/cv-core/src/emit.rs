@@ -50,6 +50,12 @@ pub fn emit(
         Harness::Hermes => {
             anyhow::bail!("emit to hermes requires the `sqlite` feature")
         }
+        #[cfg(feature = "sqlite")]
+        Harness::Cursor => crate::harness::cursor::emit(session, out_dir, opts),
+        #[cfg(not(feature = "sqlite"))]
+        Harness::Cursor => {
+            anyhow::bail!("emit to cursor requires the `sqlite` feature")
+        }
         // Emitters living in their own adapter modules.
         Harness::Kimi => crate::harness::kimi::emit(session, out_dir, opts),
         Harness::LmStudio => crate::harness::lmstudio::emit(session, out_dir, opts),
@@ -126,6 +132,9 @@ fn reparse_emitted(target: Harness, result: &EmitResult) -> Result<Session> {
             .parse(&sref(result.new_id.clone(), result.path.clone())),
         // Qwen reuses Gemini's emitter (same record shape) but its own parser.
         Harness::Qwen => crate::harness::qwen::Qwen::new()
+            .parse(&sref(result.new_id.clone(), result.path.clone())),
+        #[cfg(feature = "sqlite")]
+        Harness::Cursor => crate::harness::cursor::Cursor::new()
             .parse(&sref(result.new_id.clone(), result.path.clone())),
         other => anyhow::bail!("re-parse for {other} not supported"),
     }
@@ -315,6 +324,8 @@ pub fn supported_targets() -> &'static [Harness] {
         Harness::Roo,
         Harness::Continue,
         Harness::Qwen,
+        #[cfg(feature = "sqlite")]
+        Harness::Cursor,
     ]
 }
 

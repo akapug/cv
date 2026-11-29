@@ -26,14 +26,18 @@
 //! one machine). Anything absent is skipped gracefully — a missing table, key, or field never
 //! panics and never fails the whole session.
 
-use super::Adapter;
+use super::{Adapter, EmitResult};
+use crate::emit::EmitOptions;
 use crate::ir::*;
 use anyhow::{Context, Result};
-use chrono::{TimeZone, Utc};
-use rusqlite::{Connection, OpenFlags};
-use serde_json::Value;
+use chrono::{DateTime, TimeZone, Utc};
+use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use rusqlite::{Connection, OpenFlags, params};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 pub struct Cursor {
     /// `<AppSupport>/Cursor/User` if it exists.
@@ -152,6 +156,14 @@ impl Adapter for Cursor {
             return parse_legacy(&conn, r, legacy_id);
         }
         parse_global(&conn, r)
+    }
+
+    fn emit(&self, session: &Session, out_dir: &Path) -> Result<EmitResult> {
+        emit(session, out_dir, &EmitOptions::default())
+    }
+
+    fn can_emit(&self) -> bool {
+        true
     }
 }
 
@@ -709,6 +721,434 @@ fn legacy_bubble_to_message(b: &Value) -> Option<Message> {
     (!m.content.is_empty()).then_some(m)
 }
 
+// ---------------------------------------------------------------------------
+// Emit (IR -> cursorDiskKV)
+// ---------------------------------------------------------------------------
+//
+// Writes the newer `fullConversationHeadersOnly` + external `bubbleId:` shape into the global
+// `state.vscdb`. `out_dir` is resolved generously: the `state.vscdb` file itself, its parent
+// (`globalStorage/`), the `User/` dir, or any directory (which gets `globalStorage/state.vscdb`
+// appended). When the session carries a cwd we also best-effort link the composer into an
+// existing matching `workspaceStorage/<hash>/` entry so Cursor/cv recover the cwd; if no workspace
+// matches we still emit globally (the thread just surfaces with `cwd = None`).
+
+/// A tool result collected up front so assistant bubbles can embed call+result together in
+/// `toolFormerData` (Cursor's shape — the IR keeps them on separate turns).
+struct PendingResult {
+    content: String,
+    is_error: bool,
+    tool_name: Option<String>,
+    status: Option<String>,
+}
+
+fn dt_ms(t: Option<DateTime<Utc>>) -> i64 {
+    t.map(|d| d.timestamp_millis()).unwrap_or(0)
+}
+
+/// Resolve which `state.vscdb` to write.
+fn resolve_db_path(out_dir: &Path) -> PathBuf {
+    if out_dir
+        .file_name()
+        .map(|n| n == "state.vscdb")
+        .unwrap_or(false)
+    {
+        return out_dir.to_path_buf();
+    }
+    let direct = out_dir.join("state.vscdb");
+    if direct.exists() {
+        return direct;
+    }
+    out_dir.join("globalStorage").join("state.vscdb")
+}
+
+/// Characters left unescaped in a `file://` URI path (everything else %XX-encoded).
+const FILE_URI_ENCODE_SET: &AsciiSet = &CONTROLS.add(b' ').add(b'%').add(b'?').add(b'#');
+
+/// `/a/b c` -> `file:///a/b%20c` (inverse of [`file_uri_to_path`]).
+fn path_to_file_uri(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    let encoded = utf8_percent_encode(&s, FILE_URI_ENCODE_SET).to_string();
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+/// Plain display text for a bubble: text blocks plus file/image placeholders. Thinking, tool
+/// calls and results are carried in their own fields, not in `text`.
+fn bubble_text(m: &Message) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for b in &m.content {
+        match b {
+            Block::Text { text } => parts.push(text.clone()),
+            Block::File { path, source, .. } => parts.push(format!(
+                "[file: {}]",
+                path.as_deref().or(source.as_deref()).unwrap_or("?")
+            )),
+            Block::Image { .. } => parts.push("[image]".into()),
+            _ => {}
+        }
+    }
+    let s = parts.join("\n");
+    (!s.trim().is_empty()).then_some(s)
+}
+
+/// Build the `toolFormerData` object for one tool call (+ its result when known).
+fn tool_former_data(
+    name: &str,
+    id: &str,
+    input: &Value,
+    result: Option<&PendingResult>,
+) -> Value {
+    let mut tf = Map::new();
+    tf.insert("name".into(), json!(name));
+    tf.insert("toolCallId".into(), json!(id));
+    // `params` is a JSON-encoded string in the wild; the parser also accepts a bare object.
+    let args = serde_json::to_string(input).unwrap_or_else(|_| "{}".into());
+    tf.insert("params".into(), json!(args));
+    match result {
+        Some(r) => {
+            tf.insert("result".into(), json!(r.content));
+            let status = r
+                .status
+                .clone()
+                .unwrap_or_else(|| {
+                    if r.is_error { "error".into() } else { "completed".into() }
+                });
+            tf.insert("status".into(), json!(status));
+            if r.is_error {
+                tf.insert("error".into(), json!(r.content));
+            }
+        }
+        None => {
+            tf.insert("status".into(), json!("completed"));
+        }
+    }
+    Value::Object(tf)
+}
+
+/// Emit `session` into Cursor's global `state.vscdb` under `out_dir`. See module docs for the
+/// accepted `out_dir` shapes. Returns the DB path and the new composer id.
+pub fn emit(session: &Session, out_dir: &Path, opts: &EmitOptions) -> Result<EmitResult> {
+    let composer_id = opts
+        .new_id
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let db_path = resolve_db_path(out_dir);
+    if let Some(parent) = db_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let conn = Connection::open(&db_path)
+        .with_context(|| format!("opening {}", db_path.display()))?;
+    // `IF NOT EXISTS` keeps this safe against a real Cursor DB (which already has the table)
+    // and against a fresh dry-run DB.
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS cursorDiskKV (key TEXT PRIMARY KEY, value BLOB);",
+    )
+    .context("creating cursorDiskKV")?;
+
+    // Timestamps (ms since epoch, Cursor's unit).
+    let created_ms = dt_ms(session.created_at.or(session.updated_at)).max(1);
+    let updated_ms = dt_ms(session.updated_at.or(session.created_at)).max(created_ms);
+
+    // Index tool results by tool_use_id up front: Cursor folds call+result into one bubble.
+    let mut results: HashMap<String, PendingResult> = HashMap::new();
+    for m in &session.messages {
+        for b in &m.content {
+            if let Block::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+                tool_name,
+                status,
+                ..
+            } = b
+            {
+                results.entry(tool_use_id.clone()).or_insert(PendingResult {
+                    content: content.clone(),
+                    is_error: *is_error,
+                    tool_name: tool_name.clone(),
+                    status: status.clone(),
+                });
+            }
+        }
+    }
+
+    // Build bubbles: (bubble_id, bubble_type, json_value). bubble_type 1=user, 2=assistant.
+    let mut bubbles: Vec<(String, i64, Value)> = Vec::new();
+    let mut consumed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut next_ts = created_ms;
+    let push_bubble = |bubbles: &mut Vec<(String, i64, Value)>,
+                          btype: i64,
+                          ts: i64,
+                          fields: Map<String, Value>| {
+        let bubble_id = Uuid::new_v4().to_string();
+        let mut v = Map::new();
+        v.insert("bubbleId".into(), json!(bubble_id));
+        v.insert("type".into(), json!(btype));
+        v.insert("createdAt".into(), json!(ts));
+        for (k, val) in fields {
+            v.insert(k, val);
+        }
+        bubbles.push((bubble_id, btype, Value::Object(v)));
+    };
+
+    for m in &session.messages {
+        // Cursor has no standalone system turn; skip (same policy as the Claude emitter).
+        if m.role == Role::System {
+            continue;
+        }
+        let ts = dt_ms(m.timestamp).max(1);
+        next_ts = next_ts.max(ts);
+        match m.role {
+            Role::User => {
+                let Some(text) = bubble_text(m) else { continue };
+                let mut fields = Map::new();
+                fields.insert("text".into(), json!(text));
+                push_bubble(&mut bubbles, 1, ts, fields);
+            }
+            Role::Assistant => {
+                // Main bubble: thinking + text + model + usage.
+                let mut fields = Map::new();
+                if let Some(text) = bubble_text(m) {
+                    fields.insert("text".into(), json!(text));
+                }
+                let thinking_text: String = m
+                    .content
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Thinking { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .filter(|t| !t.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                if !thinking_text.is_empty() {
+                    fields.insert("thinking".into(), json!({ "text": thinking_text }));
+                }
+                let model = m.model.as_ref().or(session.model.as_ref());
+                if let Some(model) = model {
+                    fields.insert(
+                        "modelInfo".into(),
+                        json!({ "modelName": model }),
+                    );
+                }
+                if let Some(u) = &m.usage {
+                    if u.input_tokens.is_some() || u.output_tokens.is_some() {
+                        fields.insert(
+                            "tokenCount".into(),
+                            json!({
+                                "inputTokens": u.input_tokens,
+                                "outputTokens": u.output_tokens,
+                            }),
+                        );
+                    }
+                }
+                if let Some(mode) = m
+                    .extra
+                    .get("unifiedMode")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    fields.insert("unifiedMode".into(), json!(mode));
+                }
+                // Skip an assistant bubble that would carry nothing at all.
+                if !fields.is_empty() {
+                    push_bubble(&mut bubbles, 2, ts, fields);
+                }
+                // One bubble per tool call, result folded in when known.
+                for b in &m.content {
+                    if let Block::ToolUse { id, name, input } = b {
+                        consumed.insert(id.clone());
+                        let result = results.get(id);
+                        let mut fields = Map::new();
+                        fields.insert(
+                            "toolFormerData".into(),
+                            tool_former_data(name, id, input, result),
+                        );
+                        if let Some(mode) = m
+                            .extra
+                            .get("unifiedMode")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            fields.insert("unifiedMode".into(), json!(mode));
+                        }
+                        push_bubble(&mut bubbles, 2, ts, fields);
+                    }
+                }
+            }
+            Role::Tool | Role::System => {
+                // System turns are skipped above; Tool results were folded into the assistant's
+                // toolFormerData, so nothing is emitted here unless a result never matched a
+                // ToolUse (handled in the orphan pass below).
+            }
+        }
+    }
+
+    // Orphan tool results (no matching ToolUse anywhere): keep them visible as bubbles.
+    for (id, r) in &results {
+        if consumed.contains(id) {
+            continue;
+        }
+        let name = r.tool_name.clone().unwrap_or_else(|| "tool".into());
+        let mut fields = Map::new();
+        fields.insert(
+            "toolFormerData".into(),
+            tool_former_data(&name, id, &Value::Null, Some(r)),
+        );
+        push_bubble(&mut bubbles, 2, updated_ms, fields);
+    }
+
+    // composerData record: metadata + ordered headers pointing at the bubbles.
+    let title = session
+        .title
+        .clone()
+        .or_else(|| session.first_user_text())
+        .map(|s| crate::ir::truncate(&s, 80))
+        .unwrap_or_else(|| "Imported session".into());
+    let mut cd = Map::new();
+    cd.insert("composerId".into(), json!(composer_id));
+    cd.insert("name".into(), json!(title));
+    cd.insert("createdAt".into(), json!(created_ms));
+    cd.insert("lastUpdatedAt".into(), json!(updated_ms.max(next_ts)));
+    cd.insert("unifiedMode".into(), json!("agent"));
+    cd.insert("_v".into(), json!(3));
+    if let Some(model) = session.model.as_ref().filter(|s| !s.is_empty()) {
+        cd.insert("modelConfig".into(), json!({ "modelName": model }));
+    }
+    cd.insert(
+        "fullConversationHeadersOnly".into(),
+        Value::Array(
+            bubbles
+                .iter()
+                .map(|(bid, btype, _)| json!({ "bubbleId": bid, "type": btype }))
+                .collect(),
+        ),
+    );
+    let cd_json = serde_json::to_string(&Value::Object(cd))?;
+
+    conn.execute(
+        "INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+        params![format!("composerData:{composer_id}"), cd_json],
+    )
+    .context("inserting composerData")?;
+    for (bid, _, bjson) in &bubbles {
+        conn.execute(
+            "INSERT OR REPLACE INTO cursorDiskKV (key, value) VALUES (?1, ?2)",
+            params![
+                format!("bubbleId:{composer_id}:{bid}"),
+                serde_json::to_string(bjson)?
+            ],
+        )
+        .context("inserting bubble")?;
+    }
+
+    // Best-effort workspace link so the thread recovers its cwd in cv/Cursor listings.
+    // `new_cwd` (a `port --to-dir` override) wins over the recorded cwd, mirroring
+    // `emit::effective_cwd`.
+    if let Some(cwd) = opts.new_cwd.clone().or_else(|| session.cwd.clone()) {
+        if let Some(user_dir) = db_path
+            .parent()
+            .filter(|p| p.file_name().map(|n| n == "globalStorage").unwrap_or(false))
+            .and_then(|p| p.parent())
+        {
+            if let Err(e) = link_workspace(
+                user_dir,
+                &composer_id,
+                &title,
+                &cwd,
+                created_ms,
+                updated_ms,
+            ) {
+                eprintln!("cv: cursor emit: workspace link skipped ({e:#})");
+            }
+        }
+    }
+
+    Ok(EmitResult {
+        path: db_path,
+        new_id: composer_id.clone(),
+        resume_hint: Some(format!(
+            "open in Cursor — composer {composer_id} appears in chat history"
+        )),
+    })
+}
+
+/// Link `composer_id` into the `composer.composerData.allComposers` of whichever
+/// `workspaceStorage/<hash>/` belongs to `cwd`. Best-effort: returns Err when no matching
+/// workspace exists or the write fails (caller downgrades to a warning).
+fn link_workspace(
+    user_dir: &Path,
+    composer_id: &str,
+    name: &str,
+    cwd: &Path,
+    created_ms: i64,
+    updated_ms: i64,
+) -> Result<()> {
+    let ws_root = user_dir.join("workspaceStorage");
+    let want_uri = path_to_file_uri(cwd);
+    let mut matched = None;
+    if let Ok(rd) = std::fs::read_dir(&ws_root) {
+        for e in rd.flatten() {
+            let ws = e.path();
+            if !ws.is_dir() {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(ws.join("workspace.json")) else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            if v.get("folder").and_then(Value::as_str) == Some(want_uri.as_str()) {
+                matched = Some(ws);
+                break;
+            }
+        }
+    }
+    let Some(ws) = matched else {
+        anyhow::bail!("no workspaceStorage entry for {}", cwd.display());
+    };
+    let db = ws.join("state.vscdb");
+    let conn = Connection::open(&db).with_context(|| format!("opening {}", db.display()))?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value BLOB);",
+    )
+    .context("creating ItemTable")?;
+
+    let mut data = item_table_get(&conn, "composer.composerData")
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .unwrap_or_else(|| json!({ "allComposers": [] }));
+    if !data.is_object() {
+        data = json!({ "allComposers": [] });
+    }
+    if data.get("allComposers").and_then(Value::as_array).is_none() {
+        data["allComposers"] = Value::Array(Vec::new());
+    }
+    let all = data["allComposers"].as_array_mut().expect("allComposers array");
+    if all.iter().any(|c| {
+        c.get("composerId").and_then(Value::as_str) == Some(composer_id)
+    }) {
+        return Ok(());
+    }
+    all.push(json!({
+        "composerId": composer_id,
+        "name": name,
+        "createdAt": created_ms,
+        "lastUpdatedAt": updated_ms,
+    }));
+    conn.execute(
+        "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?1, ?2)",
+        params!["composer.composerData", serde_json::to_string(&data)?],
+    )
+    .context("writing composer.composerData")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -977,5 +1417,174 @@ mod tests {
             Some(PathBuf::from("/Users/x/Application Support"))
         );
         assert_eq!(file_uri_to_path("vscode-remote://foo/bar"), None);
+    }
+
+    // -----------------------------------------------------------------
+    // emit
+    // -----------------------------------------------------------------
+
+    fn temp_user_dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cv-cursor-emit-{}", Uuid::new_v4()));
+        fs::create_dir_all(d.join("globalStorage")).unwrap();
+        d
+    }
+
+    fn sample_ir_session() -> Session {
+        let mut user = Message::new(Role::User);
+        user.content.push(Block::Text {
+            text: "fix the flaky test".into(),
+        });
+        let mut asst = Message::new(Role::Assistant);
+        asst.model = Some("claude-test".into());
+        asst.content.push(Block::Thinking {
+            text: "look at the test".into(),
+            signature: None,
+            encrypted: None,
+            redacted: false,
+        });
+        asst.content.push(Block::Text {
+            text: "On it.".into(),
+        });
+        asst.content.push(Block::ToolUse {
+            id: "call_1".into(),
+            name: "run_shell".into(),
+            input: json!({ "cmd": "cargo test" }),
+        });
+        let mut tool = Message::new(Role::Tool);
+        tool.content.push(Block::ToolResult {
+            tool_use_id: "call_1".into(),
+            content: "1 failed".into(),
+            is_error: true,
+            tool_name: Some("run_shell".into()),
+            status: Some("error".into()),
+            details: None,
+        });
+        let mut sys = Message::new(Role::System);
+        sys.content.push(Block::Text {
+            text: "you are helpful".into(),
+        });
+        Session {
+            id: "src".into(),
+            harness: Harness::Claude,
+            cwd: Some(PathBuf::from("/tmp/proj")),
+            title: Some("fix flaky".into()),
+            created_at: Some(Utc::now()),
+            updated_at: Some(Utc::now()),
+            model: Some("claude-test".into()),
+            git: None,
+            messages: vec![sys, user, asst, tool],
+            source_path: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    #[test]
+    fn emit_writes_composer_and_bubbles_that_reparse() {
+        let user_dir = temp_user_dir();
+        let session = sample_ir_session();
+        let res = emit(&session, &user_dir, &EmitOptions::default()).unwrap();
+        assert!(res.path.ends_with("state.vscdb"));
+        assert!(!res.new_id.is_empty());
+
+        // discover_global sees the thread; parse_global round-trips the content.
+        let conn = open_ro(&res.path).unwrap();
+        let mut out = Vec::new();
+        discover_global(&conn, &res.path, &HashMap::new(), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].id, res.new_id);
+        assert_eq!(out[0].title.as_deref(), Some("fix flaky"));
+        // user + assistant-text + assistant-tool bubbles = 3 (system skipped).
+        assert_eq!(out[0].message_count, 3);
+
+        let parsed = parse_global(&conn, &sref(&res.new_id)).unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("fix flaky"));
+        assert_eq!(parsed.messages.len(), 3);
+        assert_eq!(parsed.messages[0].role, Role::User);
+        assert_eq!(
+            parsed.messages[0].text().as_deref(),
+            Some("fix the flaky test")
+        );
+        // assistant text bubble
+        assert!(parsed
+            .messages
+            .iter()
+            .any(|m| m.text().as_deref() == Some("On it.")));
+        // tool call + folded error result on one assistant message
+        let tool_msg = parsed
+            .messages
+            .iter()
+            .find(|m| {
+                m.content.iter().any(|b| matches!(b, Block::ToolUse { name, .. } if name == "run_shell"))
+            })
+            .expect("tool message");
+        assert!(tool_msg.content.iter().any(|b| matches!(
+            b,
+            Block::ToolResult { tool_use_id, is_error, content, .. }
+                if tool_use_id == "call_1" && *is_error && content.contains("1 failed")
+        )));
+        // thinking survived
+        assert!(parsed.messages.iter().any(|m| m
+            .content
+            .iter()
+            .any(|b| matches!(b, Block::Thinking { text, .. } if text == "look at the test"))));
+        let _ = fs::remove_dir_all(&user_dir);
+    }
+
+    #[test]
+    fn emit_accepts_state_vscdb_path_directly() {
+        let user_dir = temp_user_dir();
+        let db = user_dir.join("globalStorage").join("state.vscdb");
+        let session = sample_ir_session();
+        let res = emit(&session, &db, &EmitOptions::default()).unwrap();
+        assert_eq!(res.path, db);
+        let _ = fs::remove_dir_all(&user_dir);
+    }
+
+    #[test]
+    fn emit_links_matching_workspace_for_cwd() {
+        let user_dir = temp_user_dir();
+        let cwd = PathBuf::from("/tmp/cv-emit-ws");
+        // Fabricate a workspaceStorage entry whose folder URI matches cwd.
+        let ws = user_dir.join("workspaceStorage").join("abc123");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(
+            ws.join("workspace.json"),
+            format!(r#"{{"folder":"{}"}}"#, path_to_file_uri(&cwd)),
+        )
+        .unwrap();
+        let ws_conn = Connection::open(ws.join("state.vscdb")).unwrap();
+        ws_conn
+            .execute_batch("CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value BLOB);")
+            .unwrap();
+        drop(ws_conn);
+
+        let mut session = sample_ir_session();
+        session.cwd = Some(cwd.clone());
+        let res = emit(&session, &user_dir, &EmitOptions::default()).unwrap();
+
+        let conn = Connection::open(ws.join("state.vscdb")).unwrap();
+        let raw = item_table_get(&conn, "composer.composerData").expect("composerData written");
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        let all = v["allComposers"].as_array().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0]["composerId"].as_str().unwrap(), res.new_id);
+        assert_eq!(all[0]["name"].as_str().unwrap(), "fix flaky");
+        let _ = fs::remove_dir_all(&user_dir);
+    }
+
+    #[test]
+    fn emit_without_matching_workspace_still_succeeds() {
+        let user_dir = temp_user_dir();
+        let session = sample_ir_session(); // cwd /tmp/proj, no workspaceStorage entry
+        let res = emit(&session, &user_dir, &EmitOptions::default()).unwrap();
+        assert!(res.path.exists());
+        let _ = fs::remove_dir_all(&user_dir);
+    }
+
+    #[test]
+    fn path_to_file_uri_roundtrips() {
+        let p = PathBuf::from("/tmp/some dir/with%percent");
+        let uri = path_to_file_uri(&p);
+        assert_eq!(file_uri_to_path(&uri), Some(p));
     }
 }
