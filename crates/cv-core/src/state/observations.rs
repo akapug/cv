@@ -492,7 +492,7 @@ fn record_lane(store: &StateStore, ev: &crate::hooks::Event, payload: &Value, ts
     let norm_cwd = ev.normalized_cwd();
 
     let resolved_cwd = norm_cwd.or_else(|| ev.cwd.clone());
-    crate::lanes::append_lane_event(&LaneEvent {
+    let lane = LaneEvent {
         ts: now,
         event,
         session_id: ev.session.id.clone(),
@@ -502,28 +502,18 @@ fn record_lane(store: &StateStore, ev: &crate::hooks::Event, payload: &Value, ts
         agent_transcript_path: agent.transcript.clone(),
         cwd: resolved_cwd,
         last_text,
+    };
+    let run_id = crate::lanes::append_lane_run(store, &lane, |run| {
+        run.harness = Some(ev.harness.as_str().into());
+        if event == crate::lanes::LaneEventKind::Start {
+            run.pid = payload.get("pid").and_then(Value::as_i64);
+            run.proc_start_time = run.pid.and_then(crate::state::tables::proc_start_time_of);
+            run.boot_id = crate::lanes::current_boot_id();
+        }
     })
     .context("appending to the lane ledger")?;
-
-    // append_lane_event owns start/stop coalescing and lineage. Enrich the
-    // same run with the spawning process and the exact endpoint from this call.
-    let Some(mut run) = store
-        .list_lane_runs_for_session(&ev.session.id)?
-        .into_iter()
-        .rev()
-        .find(|r| r.agent_id.as_deref() == Some(agent.id.as_str()))
-    else {
-        return Ok(());
-    };
-    run.harness = Some(ev.harness.as_str().into());
-    if event == crate::lanes::LaneEventKind::Start {
-        run.pid = payload.get("pid").and_then(Value::as_i64);
-        run.proc_start_time = run.pid.and_then(crate::state::tables::proc_start_time_of);
-        run.boot_id = crate::lanes::current_boot_id();
-    }
-    store.record_lane_start(&run)?;
     if let Some(endpoint) = crate::task::default_endpoint() {
-        store.bind_lane_endpoint(&run.run_id, &endpoint)?;
+        store.bind_lane_endpoint(&run_id, &endpoint)?;
     }
     Ok(())
 }
@@ -546,4 +536,48 @@ fn dropping_a_displaced_receiver_preserves_the_replacement_socket() {
     let runs = store.list_lane_runs_for_session("parent").unwrap();
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].agent_id.as_deref(), Some("child"));
+}
+
+#[test]
+fn lane_hooks_decode_only_their_own_run_for_256_siblings() {
+    use super::tables::RUN_DECODES;
+    let _world = crate::test_world("lane-siblings");
+    let store = StateStore::default_store().unwrap();
+    let mut receiver = HookReceiver::bind(store.clone()).unwrap();
+    let scope = crate::env::Env::reenter(crate::env::Env::current());
+    let pid = i64::from(std::process::id());
+    RUN_DECODES.set(0);
+    for hook in ["SubagentStart", "SubagentStop"] {
+        for i in 0..256 {
+            scope.set("CV_ENDPOINT", format!("worker-{i}"));
+            observe(
+                "lane",
+                Harness::Claude,
+                &serde_json::json!({
+                    "session_id": "parent", "hook_event_name": hook, "agent_id": format!("child-{i}"),
+                    "agent_type": "worker", "pid": pid, "agent_transcript_path": format!("agent-child-{i}.jsonl"),
+                    "last_assistant_message": (hook == "SubagentStop").then(|| format!("done {i}\nmore")),
+                }),
+            );
+            receiver.read_one().unwrap();
+        }
+        assert_eq!(RUN_DECODES.get(), if hook == "SubagentStart" { 0 } else { 256 });
+    }
+    let runs = store.list_lane_runs_for_session("parent").unwrap();
+    assert_eq!(runs.len(), 256);
+    for run in runs {
+        let i = run.agent_id.as_deref().unwrap().strip_prefix("child-").unwrap();
+        assert_eq!(run.agent_type.as_deref(), Some("worker"));
+        assert_eq!(run.harness.as_deref(), Some(Harness::Claude.as_str()));
+        assert_eq!(run.pid, Some(pid));
+        assert_eq!(run.proc_start_time, super::tables::proc_start_time_of(pid));
+        assert_eq!(run.boot_id, crate::lanes::current_boot_id());
+        assert_eq!(run.agent_transcript_path, Some(format!("agent-child-{i}.jsonl")));
+        assert_eq!(run.exit_status.as_deref(), Some("hook_stop"));
+        assert!(run.exited_at.unwrap() >= run.started_at);
+        assert_eq!(run.last_text, Some(format!("done {i}")));
+        let endpoints = store.endpoints_for_run(&run.run_id).unwrap();
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].endpoint, format!("worker-{i}"));
+    }
 }

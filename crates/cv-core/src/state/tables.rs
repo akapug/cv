@@ -987,6 +987,38 @@ impl StateStore {
             .flatten())
     }
 
+    /// Prefer the newest active run, then the newest compatible closed run. Keep the
+    /// legacy session-as-agent fallback separate so the usual lookup uses the agent index.
+    pub(crate) fn lane_run_for_stop(
+        &self,
+        session: &str,
+        agent: &str,
+        coalesces: impl Fn(&LaneRun) -> bool,
+    ) -> Result<Option<LaneRun>, StateError> {
+        Ok(self
+            .read_in(|conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT run_id, session_id, agent_id, agent_type, harness, pid, proc_start_time,
+                        boot_id, transcript_path, agent_transcript_path, cwd, started_at,
+                        exited_at, exit_status, last_text
+                 FROM (
+                     SELECT * FROM lane_runs WHERE agent_id = ?2 AND session_id = ?1
+                     UNION ALL
+                     SELECT * FROM lane_runs WHERE ?1 = ?2 AND agent_id IS NULL AND session_id = ?1
+                 )
+                 ORDER BY exited_at IS NOT NULL, started_at DESC, run_id DESC",
+                )?;
+                for row in stmt.query_map([session, agent], row_to_lane_run)? {
+                    let run = row?;
+                    if run.exited_at.is_none() || coalesces(&run) {
+                        return Ok(Some(run));
+                    }
+                }
+                Ok(None)
+            })?
+            .flatten())
+    }
+
     /// List all `LaneRun`s recorded for `session_id`, oldest first.
     pub fn list_lane_runs_for_session(&self, session_id: &str) -> Result<Vec<LaneRun>, StateError> {
         Ok(self
@@ -1356,7 +1388,14 @@ fn lineage_bfs(
     Ok(edges)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static RUN_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn row_to_lane_run(r: &rusqlite::Row<'_>) -> rusqlite::Result<LaneRun> {
+    #[cfg(test)]
+    RUN_DECODES.set(RUN_DECODES.get() + 1);
     Ok(LaneRun {
         run_id: r.get(0)?,
         session_id: r.get(1)?,

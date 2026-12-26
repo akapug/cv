@@ -721,137 +721,7 @@ pub fn append_lane_event(ev: &LaneEvent) -> std::io::Result<()> {
     #[cfg(feature = "sqlite")]
     {
         let store = crate::state::StateStore::default_store().map_err(state_err_to_io)?;
-        match ev.event {
-            LaneEventKind::Start => {
-                let started_ms = ev.ts.timestamp_millis();
-                let run_id = format!("{}:{}:{}", ev.session_id, ev.agent_id, uuid::Uuid::now_v7());
-                let run = crate::state::LaneRun {
-                    run_id: run_id.clone(),
-                    session_id: ev.session_id.clone(),
-                    agent_id: Some(ev.agent_id.clone()),
-                    agent_type: ev.agent_type.clone(),
-                    harness: None,
-                    pid: None,
-                    proc_start_time: None,
-                    boot_id: None,
-                    transcript_path: ev.transcript_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                    agent_transcript_path: ev
-                        .agent_transcript_path
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned()),
-                    cwd: ev.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                    started_at: started_ms,
-                    exited_at: None,
-                    exit_status: None,
-                    last_text: ev.last_text.clone(),
-                };
-                store.record_lane_start(&run).map_err(state_err_to_io)?;
-                bump_lane_write_gen();
-                let child_sid = child_session_id_of_event(ev);
-                record_lineage_edge_best_effort(
-                    &ev.session_id,
-                    &child_sid,
-                    "parent_subagent",
-                    None,
-                    None,
-                    serde_json::json!({
-                        "run_id": run_id,
-                        "agent_id": ev.agent_id,
-                        "agent_type": ev.agent_type,
-                    }),
-                );
-            }
-            LaneEventKind::Stop => {
-                // Round sub-millisecond timestamps up by 1ms so `exited_at >= last_turn_at` is
-                // preserved across millisecond storage in `lane_runs`.
-                let exited_ms =
-                    ev.ts.timestamp_millis() + i64::from(!ev.ts.timestamp_subsec_nanos().is_multiple_of(1_000_000));
-                let session_runs = store
-                    .list_lane_runs_for_session(&ev.session_id)
-                    .map_err(state_err_to_io)?;
-                let matches_agent = |r: &crate::state::LaneRun| {
-                    r.agent_id.as_deref() == Some(ev.agent_id.as_str())
-                        || (r.agent_id.is_none() && r.session_id == ev.agent_id)
-                };
-                // Prefer an active run; otherwise coalesce onto a matching non-`stop_only` run
-                // already closed by `hook_lane` (`StateStore::record_lane_exit`) for the same stop.
-                let target = session_runs
-                    .iter()
-                    .rev()
-                    .find(|r| matches_agent(r) && r.exited_at.is_none())
-                    .cloned()
-                    .or_else(|| {
-                        session_runs.into_iter().rev().find(|r| {
-                            matches_agent(r)
-                                && r.exit_status.as_deref() != Some("stop_only")
-                                && r.exited_at.is_some_and(|prev| {
-                                    (exited_ms - prev).abs() <= 60_000
-                                        || r.exit_status.is_none()
-                                        || is_clean_stop_exit_status(r.exit_status.as_deref())
-                                })
-                        })
-                    });
-                if let Some(existing) = target {
-                    let final_exited = existing.exited_at.map_or(exited_ms, |prev| prev.max(exited_ms));
-                    let updated = crate::state::LaneRun {
-                        agent_type: ev.agent_type.clone().or(existing.agent_type),
-                        transcript_path: ev
-                            .transcript_path
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .or(existing.transcript_path),
-                        agent_transcript_path: ev
-                            .agent_transcript_path
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .or(existing.agent_transcript_path),
-                        cwd: ev
-                            .cwd
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .or(existing.cwd),
-                        exited_at: Some(final_exited),
-                        exit_status: Some("hook_stop".into()),
-                        last_text: ev.last_text.clone().or(existing.last_text.clone()),
-                        ..existing
-                    };
-                    store.record_lane_start(&updated).map_err(state_err_to_io)?;
-                    store
-                        .record_lane_exit(
-                            &updated.run_id,
-                            final_exited,
-                            Some("hook_stop"),
-                            updated.last_text.as_deref(),
-                        )
-                        .map_err(state_err_to_io)?;
-                } else {
-                    let run_id = format!("stop:{}:{}:{}", ev.session_id, ev.agent_id, uuid::Uuid::now_v7());
-                    let stop_run = crate::state::LaneRun {
-                        run_id,
-                        session_id: ev.session_id.clone(),
-                        agent_id: Some(ev.agent_id.clone()),
-                        agent_type: ev.agent_type.clone(),
-                        harness: None,
-                        pid: None,
-                        proc_start_time: None,
-                        boot_id: None,
-                        transcript_path: ev.transcript_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                        agent_transcript_path: ev
-                            .agent_transcript_path
-                            .as_ref()
-                            .map(|p| p.to_string_lossy().into_owned()),
-                        cwd: ev.cwd.as_ref().map(|p| p.to_string_lossy().into_owned()),
-                        started_at: exited_ms,
-                        exited_at: Some(exited_ms),
-                        exit_status: Some("stop_only".into()),
-                        last_text: ev.last_text.clone(),
-                    };
-                    store.record_lane_start(&stop_run).map_err(state_err_to_io)?;
-                }
-                bump_lane_write_gen();
-            }
-        }
-        Ok(())
+        append_lane_run(&store, ev, |_| {}).map(drop)
     }
     #[cfg(not(feature = "sqlite"))]
     {
@@ -865,6 +735,85 @@ pub fn append_lane_event(ev: &LaneEvent) -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
         f.write_all(line.as_bytes())
     }
+}
+
+/// Enrich exactly the run being written, including when a stop coalesces with an older
+/// active run. Return its identity for endpoint binding without rediscovering it by agent.
+#[cfg(feature = "sqlite")]
+pub(crate) fn append_lane_run(
+    store: &crate::state::StateStore,
+    ev: &LaneEvent,
+    enrich: impl FnOnce(&mut crate::state::LaneRun),
+) -> std::io::Result<String> {
+    let stop = ev.event == LaneEventKind::Stop;
+    // Round a stop up so exited_at >= last_turn_at survives millisecond storage.
+    let ms = ev.ts.timestamp_millis() + i64::from(stop && !ev.ts.timestamp_subsec_nanos().is_multiple_of(1_000_000));
+    let existing = if stop {
+        store
+            .lane_run_for_stop(&ev.session_id, &ev.agent_id, |run| {
+                run.exit_status.as_deref() != Some("stop_only")
+                    && (run.exited_at.is_some_and(|prev| ms.abs_diff(prev) <= 60_000)
+                        || run.exit_status.is_none()
+                        || is_clean_stop_exit_status(run.exit_status.as_deref()))
+            })
+            .map_err(state_err_to_io)?
+    } else {
+        None
+    };
+    let path = |p: &PathBuf| p.to_string_lossy().into_owned();
+    let mut run = if let Some(existing) = existing {
+        crate::state::LaneRun {
+            agent_type: ev.agent_type.clone().or(existing.agent_type),
+            transcript_path: ev.transcript_path.as_ref().map(path).or(existing.transcript_path),
+            agent_transcript_path: ev
+                .agent_transcript_path
+                .as_ref()
+                .map(path)
+                .or(existing.agent_transcript_path),
+            cwd: ev.cwd.as_ref().map(path).or(existing.cwd),
+            exited_at: Some(existing.exited_at.map_or(ms, |prev| prev.max(ms))),
+            exit_status: Some("hook_stop".into()),
+            last_text: ev.last_text.clone().or(existing.last_text),
+            ..existing
+        }
+    } else {
+        let prefix = if stop { "stop:" } else { "" };
+        crate::state::LaneRun {
+            run_id: format!("{prefix}{}:{}:{}", ev.session_id, ev.agent_id, uuid::Uuid::now_v7()),
+            session_id: ev.session_id.clone(),
+            agent_id: Some(ev.agent_id.clone()),
+            agent_type: ev.agent_type.clone(),
+            harness: None,
+            pid: None,
+            proc_start_time: None,
+            boot_id: None,
+            transcript_path: ev.transcript_path.as_ref().map(path),
+            agent_transcript_path: ev.agent_transcript_path.as_ref().map(path),
+            cwd: ev.cwd.as_ref().map(path),
+            started_at: ms,
+            exited_at: stop.then_some(ms),
+            exit_status: stop.then(|| "stop_only".into()),
+            last_text: ev.last_text.clone(),
+        }
+    };
+    enrich(&mut run);
+    store.record_lane_start(&run).map_err(state_err_to_io)?;
+    bump_lane_write_gen();
+    if !stop {
+        record_lineage_edge_best_effort(
+            &ev.session_id,
+            &child_session_id_of_event(ev),
+            "parent_subagent",
+            None,
+            None,
+            serde_json::json!({
+                "run_id": run.run_id,
+                "agent_id": ev.agent_id,
+                "agent_type": ev.agent_type,
+            }),
+        );
+    }
+    Ok(run.run_id)
 }
 
 #[cfg(feature = "sqlite")]
