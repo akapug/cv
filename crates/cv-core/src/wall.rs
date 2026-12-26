@@ -77,10 +77,6 @@ impl Wall {
         };
         Ok((secs > 0).then(|| Self::new(Duration::from_secs(secs), named)))
     }
-
-    fn passed(&self) -> bool {
-        self.started.elapsed() >= self.limit
-    }
 }
 
 /// A read the wall stopped: which source, and how much of it was read.
