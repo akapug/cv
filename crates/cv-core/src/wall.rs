@@ -101,6 +101,8 @@ struct Bound {
     /// Where the [`share`] being run ends, inside the wall.
     share: Option<Instant>,
     cuts: Vec<Cut>,
+    /// The wall passed while looking for the sources ([`search`]), before any was read.
+    lost_in_search: bool,
 }
 
 impl Bound {
@@ -123,6 +125,7 @@ pub fn within<T>(wall: Option<Wall>, f: impl FnOnce() -> T) -> (T, Vec<Cut>) {
             wall,
             share: None,
             cuts: Vec::new(),
+            lost_in_search: false,
         }))
     });
     struct Restore(Option<Option<Bound>>);
@@ -170,6 +173,21 @@ pub fn share<T>(among: usize, f: impl FnOnce() -> T) -> T {
     value
 }
 
+/// Run `f`, a search for the sources about to be read. When the wall passes during it, the note
+/// says the sources were not found in time, not that their reads were slow.
+pub fn search<T>(f: impl FnOnce() -> T) -> T {
+    let before = passed();
+    let value = f();
+    if !before && passed() {
+        CURRENT.with(|c| {
+            if let Some(b) = c.borrow_mut().as_mut() {
+                b.lost_in_search = true;
+            }
+        });
+    }
+    value
+}
+
 /// How many reads the wall in force has stopped so far.
 pub fn cuts() -> usize {
     CURRENT.with(|c| c.borrow().as_ref().map_or(0, |b| b.cuts.len()))
@@ -190,6 +208,12 @@ pub fn note() -> Option<String> {
                     (None, Some(total)) => format!(" of a {} source", mib(total)),
                     _ => String::new(),
                 };
+                if bound.lost_in_search && cut.messages == 0 {
+                    return format!(
+                        "{} not found in time (the search for the sources took the bound)",
+                        cut.session
+                    );
+                }
                 format!("{} read to message {}{of}", cut.session, cut.messages)
             })
             .collect();
@@ -307,6 +331,24 @@ mod tests {
             delivered += 1;
         }
         delivered
+    }
+
+    #[test]
+    fn a_search_that_takes_the_wall_is_not_told_as_a_slow_read() {
+        let wall = Some(Wall::new(Duration::from_millis(5), "--wall-secs"));
+        let (note, _) = within(wall, || {
+            search(|| std::thread::sleep(Duration::from_millis(10)));
+            let mut all = crate::stream::CollectSink::default();
+            slow_read(
+                1,
+                Duration::ZERO,
+                &mut Guard::new("abcdefgh", Path::new("/nonexistent"), &mut all),
+            );
+            note()
+        });
+        let note = note.unwrap();
+        assert!(note.contains("abcdefgh not found in time"), "{note}");
+        assert!(!note.contains("read to message"), "{note}");
     }
 
     #[test]

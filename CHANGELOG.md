@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A recalled or qualified sub-agent opens from where the catalog recorded it; `cv pack` searches the store at most once for the rest.
 - `cv bus` and `cv hooks`: Antigravity (`agy`) conversations and `invoke_subagent` children report live `working` / `stopped` turn state via `TurnWatch` (linking sub-agents to their parent waker), and `cv hooks install antigravity --bus` installs `PreInvocation` + `Stop` auto-delivery into `hooks.json`.
 - `cv pack` quotes the sub-agents its recall finds, and `cv show` opens `agent-…@<profile>`; recall skipped them as no longer on disk.
 - A `pack`'s time is shared among its sources; one not read whole also carries the index's stored text, and says so.

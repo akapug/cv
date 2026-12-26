@@ -2268,6 +2268,22 @@ mod imp {
         lookup_in(&conn, id, harness)
     }
 
+    /// The sessions the catalog records as holding the sub-agent transcript `stem`
+    /// (`agent-…`), as recorded: no probe, no discovery. Empty on any error or a cold catalog.
+    pub(crate) fn recorded_subagent_parents(stem: &str) -> Vec<SessionRef> {
+        let Some(conn) = open() else { return Vec::new() };
+        let Ok(mut stmt) = conn.prepare(&format!(
+            "SELECT {REF_COLUMNS} FROM sessions
+             WHERE (harness, id, path) IN (SELECT harness, parent_id, parent_path FROM subagents WHERE stem=?1)",
+        )) else {
+            return Vec::new();
+        };
+        let Ok(rows) = stmt.query_map([stem], row_to_ref) else {
+            return Vec::new();
+        };
+        rows.flatten().flatten().collect()
+    }
+
     fn lookup_in(conn: &Connection, id: &str, harness: Option<Harness>) -> Vec<SessionRef> {
         let upper = prefix_end(id);
         // Binary prefix ranges use idx_sessions_id; LIKE's case-folded comparison would scan
@@ -3948,7 +3964,7 @@ mod imp {
 }
 
 #[cfg(feature = "sqlite")]
-pub(crate) use imp::{all_sessions, db_path, open_at, open_db, watches_for};
+pub(crate) use imp::{all_sessions, db_path, open_at, open_db, recorded_subagent_parents, watches_for};
 
 #[cfg(feature = "sqlite")]
 pub use imp::{
@@ -4059,6 +4075,10 @@ pub fn writer_versions() -> Vec<crate::writer_version::Observed> {
 }
 #[cfg(not(feature = "sqlite"))]
 pub fn lookup(_id: &str, _harness: Option<Harness>) -> Vec<SessionRef> {
+    Vec::new()
+}
+#[cfg(not(feature = "sqlite"))]
+pub(crate) fn recorded_subagent_parents(_stem: &str) -> Vec<SessionRef> {
     Vec::new()
 }
 #[cfg(not(feature = "sqlite"))]

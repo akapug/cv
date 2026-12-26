@@ -135,8 +135,8 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
                 collapsed_copies = collapsed;
                 let matched = !hits.is_empty();
                 let count = hits.len();
-                for (i, hit) in hits.into_iter().enumerate() {
-                    let source = resolve_hit(&hit).and_then(|(session, adapter)| {
+                for (i, (hit, found)) in find_hits(hits).into_iter().enumerate() {
+                    let source = found.and_then(|(session, adapter)| {
                         read_hit(count - i, &hit, || {
                             let selector = Some(session.session_selector());
                             build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
@@ -341,8 +341,8 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
         collapsed_copies = collapsed;
         let matched = !hits.is_empty();
         let count = hits.len();
-        for (i, hit) in hits.into_iter().enumerate() {
-            let source = resolve_hit(&hit).and_then(|(session, adapter)| {
+        for (i, (hit, found)) in find_hits(hits).into_iter().enumerate() {
+            let source = found.and_then(|(session, adapter)| {
                 read_hit(count - i, &hit, || {
                     let selector = hit.session_key.as_ref().map(|key| format!("{}:{key}", session.harness));
                     build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
@@ -880,7 +880,22 @@ struct PackSource {
     stored: Option<String>,
 }
 
-fn resolve_hit(hit: &cv_search::Hit) -> Result<(cv_core::SessionRef, Box<dyn cv_core::Adapter>)> {
+type FoundHit = Result<(cv_core::SessionRef, Box<dyn cv_core::Adapter>)>;
+
+/// Every hit's transcript, found before any is read: the time left is then shared among the reads
+/// alone.
+fn find_hits(hits: Vec<cv_search::Hit>) -> Vec<(cv_search::Hit, FoundHit)> {
+    cv_core::wall::search(|| {
+        hits.into_iter()
+            .map(|hit| {
+                let found = resolve_hit(&hit);
+                (hit, found)
+            })
+            .collect()
+    })
+}
+
+fn resolve_hit(hit: &cv_search::Hit) -> FoundHit {
     if let Some(session) = &hit.session {
         if let Some(adapter) = cv_core::custody::backing_for(session)? {
             return Ok((session.clone(), adapter));

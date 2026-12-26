@@ -169,30 +169,21 @@ pub fn fleet_agent(agent: &str, harness: Option<Harness>) -> Result<Option<Fleet
     if harness.is_some_and(|h| crate::workflow_store(h).is_none()) {
         return Ok(None);
     }
-    // A profile-qualified `agent-…@<hash>` (the key the search index names a session by) is the
-    // one copy of that agent whose transcript carries the selector.
-    let mut agent = agent;
-    if let Some((native, _)) = crate::SessionKey::split_selector(agent) {
-        let mut parents = crate::find_subagent_parents(native);
-        parents.retain(|p| harness.is_none_or(|h| p.harness == h));
-        for parent in parents {
-            let forest = crate::subagent_tree_filtered_of(&parent, SubagentDemand::Rich, None, |id, _| {
-                agent_match(id, native) == Some(true)
-            })?;
-            if let Some(found) = forest.into_iter().find(|s| s.session.session_selector() == agent) {
-                return Ok(Some(FleetAgent {
-                    parent,
-                    agent: found,
-                    holders: 1,
-                }));
-            }
+    if let Some(found) = recorded_agent(agent, harness)? {
+        return Ok(Some(found));
+    }
+    let qualified = crate::SessionKey::split_selector(agent);
+    let selector = agent;
+    let agent = qualified.map_or(agent, |(native, _)| native);
+    let mut parents = crate::find_subagent_parents(agent);
+    parents.retain(|p| harness.is_none_or(|h| p.harness == h));
+    if qualified.is_some() {
+        if let Some(found) = agent_under(&parents, agent, selector)? {
+            return Ok(Some(found));
         }
         // The hash covers the profile's path, and one store can be reached by several (a symlinked
         // home), so the index's spelling may not be today's: the native id then names the agent.
-        agent = native;
     }
-    let mut parents = crate::find_subagent_parents(agent);
-    parents.retain(|p| harness.is_none_or(|h| p.harness == h));
     // Copies of one agent across sessions read through the newest parent's copy; one agent split
     // across sessions by a resume has a single tip.
     let copies = match parents.len() {
@@ -218,6 +209,38 @@ pub fn fleet_agent(agent: &str, harness: Option<Harness>) -> Result<Option<Fleet
     let parent = parents.swap_remove(0);
     let agent = subagent(&parent, agent)?;
     Ok(Some(FleetAgent { parent, agent, holders }))
+}
+
+/// A profile-qualified `agent-…@<hash>` (the key the search index names a session by) is the one
+/// copy of that agent whose transcript carries the selector: the one under the newest of `parents`.
+fn agent_under(parents: &[SessionRef], native: &str, selector: &str) -> Result<Option<FleetAgent>> {
+    for parent in parents {
+        let forest = crate::subagent_tree_filtered_of(parent, SubagentDemand::Rich, None, |id, _| {
+            agent_match(id, native) == Some(true)
+        })?;
+        if let Some(found) = forest.into_iter().find(|s| s.session.session_selector() == selector) {
+            return Ok(Some(FleetAgent {
+                parent: parent.clone(),
+                agent: found,
+                holders: 1,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// [`fleet_agent`] for a profile-qualified selector, from the parents the catalog already records
+/// for it: no store is searched. `None` for any other spelling, and when the recorded transcript is
+/// gone or is not that agent.
+pub(crate) fn recorded_agent(selector: &str, harness: Option<Harness>) -> Result<Option<FleetAgent>> {
+    let Some((native, _)) = crate::SessionKey::split_selector(selector) else {
+        return Ok(None);
+    };
+    let stem = format!("agent-{}", native.strip_prefix("agent-").unwrap_or(native));
+    let mut parents = crate::catalog::recorded_subagent_parents(&stem);
+    parents.retain(|p| harness.is_none_or(|h| p.harness == h) && p.path.exists());
+    parents.sort_by_key(|p| std::cmp::Reverse(p.updated_at.or(p.created_at)));
+    agent_under(&parents, native, selector)
 }
 
 /// How a [`Target`] was reached, for the notes a front-end prints about it.
