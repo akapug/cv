@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 use std::io::Read;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use super::serve_tasks;
 
@@ -734,8 +735,7 @@ fn handle(request: &mut Request<'_>, ctx: &Ctx) {
     if local && is_hub_write {
         hub_grant = Some(HubWriteGrant::AdminBootstrap);
     }
-    if !(header_ok || cookie_ok || local || (!configured && authorization.is_none() && !is_hub_write))
-    {
+    if !(header_ok || cookie_ok || local || (!configured && authorization.is_none() && !is_hub_write)) {
         request.respond(json_response(
             401,
             &json!({"error":"missing or invalid credential for this route"}),
@@ -2452,17 +2452,35 @@ fn sessions_fingerprint() -> u64 {
 /// of what changed; one that fell further behind is told to reload everything (`reset`).
 const STREAM_HISTORY: usize = 64;
 
+/// Share the serialized rows as well as the scan. Each cell belongs to a single
+/// revision of the hub's lane inputs, even if its computation outlives that revision.
+type LaneJson = Arc<serde_json::value::RawValue>;
+
+struct LaneReport {
+    session: String,
+    result: Arc<OnceLock<(std::time::Instant, LaneJson)>>,
+}
+
 struct StreamState {
     cursor: u64,
     stamp: DiskStamp,
     /// `(offset, kinds)` of the most recent changes, oldest first.
     history: std::collections::VecDeque<(u64, Vec<&'static str>)>,
     last_session_scan: std::time::Instant,
+    lane_reports: std::collections::VecDeque<LaneReport>,
 }
 
 impl StreamState {
     fn record(&mut self, kinds: Vec<&'static str>) {
         self.cursor += 1;
+        // A task join, transcript, or process witness can change the compact rows.
+        // A bus heartbeat or watch edit alone leaves the source revision intact.
+        if kinds
+            .iter()
+            .any(|kind| matches!(*kind, "lanes" | "sessions" | "tasks" | "hub"))
+        {
+            self.lane_reports.clear();
+        }
         if self.history.len() == STREAM_HISTORY {
             self.history.pop_front();
         }
@@ -2518,9 +2536,46 @@ impl StreamHub {
                 stamp: DiskStamp::capture(None),
                 history: std::collections::VecDeque::from([(1, vec!["ready"])]),
                 last_session_scan: now,
+                lane_reports: Default::default(),
             }),
             wake: tokio::sync::Notify::new(),
         }
+    }
+
+    fn lane_report(&self, session: &str, build: impl FnOnce(&str) -> Value) -> LaneJson {
+        let cell = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let reports = &mut state.lane_reports;
+            // Attention also ages with wall time. Bound idle retention and keep
+            // in-flight entries joinable even under pressure from other sessions.
+            reports.retain(|r| {
+                r.result
+                    .get()
+                    .is_none_or(|(at, _)| at.elapsed() < SESSION_SCAN_INTERVAL)
+            });
+            if let Some(report) = reports.iter().find(|r| r.session == session) {
+                report.result.clone()
+            } else {
+                while reports.len() >= STREAM_HISTORY {
+                    let Some(oldest) = reports.iter().position(|r| r.result.get().is_some()) else {
+                        break;
+                    };
+                    reports.remove(oldest);
+                }
+                let result = Arc::new(OnceLock::new());
+                reports.push_back(LaneReport {
+                    session: session.to_owned(),
+                    result: result.clone(),
+                });
+                result
+            }
+        };
+        // Never hold the stream cursor lock while doing I/O or waiting for a peer.
+        let (_, data) = cell.get_or_init(|| {
+            let rows = serde_json::value::to_raw_value(&build(session)).expect("compact rows are JSON");
+            (std::time::Instant::now(), Arc::from(rows))
+        });
+        data.clone()
     }
 
     /// The wire cursor for `offset`: `<gen>:<offset>`.
@@ -2567,6 +2622,9 @@ impl StreamHub {
             })
             .unwrap_or_default();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.stamp.tasks_log != fresh_tasks || guard.stamp.hub_state != fresh_hub {
+            guard.lane_reports.clear();
+        }
         guard.stamp.tasks_log = fresh_tasks;
         guard.stamp.hub_state = fresh_hub;
         guard.stamp.bus_state = fresh_bus;
@@ -2717,16 +2775,34 @@ fn compact_files(harness: &str, id: &str) -> Value {
 
 /// One change event's data: the cursor and kinds, plus whatever the follower asked to have pushed
 /// for kinds that touch it (`ready` and `reset` touch everything).
-fn change_data(id: &str, kinds: &[&str], follow: &StreamFollow) -> String {
-    let mut v = json!({"cursor": id, "kinds": kinds});
+fn change_data(hub: &StreamHub, id: &str, kinds: &[&str], follow: &StreamFollow) -> String {
+    #[derive(serde::Serialize)]
+    struct Change<'a> {
+        cursor: &'a str,
+        kinds: &'a [&'a str],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        lanes: Option<&'a serde_json::value::RawValue>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        files: Option<Value>,
+    }
     let touches = |k: &str| kinds.iter().any(|x| *x == k || *x == "ready" || *x == "reset");
-    if let Some(session) = follow.lanes.as_deref().filter(|_| touches("lanes")) {
-        v["lanes"] = compact_lanes(session);
-    }
-    if let Some((harness, sid)) = follow.files.as_ref().filter(|_| touches("files")) {
-        v["files"] = compact_files(harness, sid);
-    }
-    v.to_string()
+    let lanes = follow
+        .lanes
+        .as_deref()
+        .filter(|_| touches("lanes"))
+        .map(|session| hub.lane_report(session, compact_lanes));
+    let files = follow
+        .files
+        .as_ref()
+        .filter(|_| touches("files"))
+        .map(|(harness, sid)| compact_files(harness, sid));
+    serde_json::to_string(&Change {
+        cursor: id,
+        kinds,
+        lanes: lanes.as_deref(),
+        files,
+    })
+    .expect("stream change is JSON")
 }
 
 fn serve_stream_with_options(
@@ -2783,10 +2859,12 @@ fn serve_stream_with_options(
                         let change = |offset, kinds: &[&'static str]| {
                             let id = init_hub.cursor_id(offset);
                             let allowed = filter_kinds(kinds);
-                            Event::default()
-                                .id(&id)
-                                .event("change")
-                                .data(change_data(&id, &allowed, &init_follow))
+                            Event::default().id(&id).event("change").data(change_data(
+                                &init_hub,
+                                &id,
+                                &allowed,
+                                &init_follow,
+                            ))
                         };
                         let (first, init_emitted, init_done) = match init_hub.resume_point(after.as_deref(), cur) {
                             StreamResume::Fresh => (Some(change(cur, &["ready"])), 0, !live || max_events == Some(0)),
@@ -2867,16 +2945,16 @@ fn serve_stream_with_options(
                         let id = hub.cursor_id(seen);
                         // Pushed rows read transcripts and the task log: build them off the runtime.
                         let data = if follow.wants() {
-                            let (id, follow) = (id.clone(), follow.clone());
+                            let (id, follow, hub) = (id.clone(), follow.clone(), hub.clone());
                             let env = env.clone();
                             tokio::task::spawn_blocking(move || {
                                 let _env = env.map(cv_core::env::Env::reenter);
-                                change_data(&id, &kinds, &follow)
+                                change_data(&hub, &id, &kinds, &follow)
                             })
                             .await
                             .ok()?
                         } else {
-                            change_data(&id, &kinds, &follow)
+                            change_data(&hub, &id, &kinds, &follow)
                         };
                         Some(Event::default().id(&id).event("change").data(data))
                     } else {
@@ -3275,6 +3353,67 @@ mod stream_tests {
         ])
         .enter();
         (scope, StreamHub::new())
+    }
+
+    #[test]
+    fn twenty_followers_share_one_lane_report_per_session_and_revision() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let home = std::env::temp_dir().join(format!("cv-stream-lanes-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (_scope, hub) = hub_in(&home);
+        let builds = AtomicUsize::new(0);
+        let build = |session: &str| json!({"session": session, "build": builds.fetch_add(1, Ordering::Relaxed)});
+        for revision in 0..2 {
+            let gate = std::sync::Barrier::new(20);
+            std::thread::scope(|scope| {
+                let followers: Vec<_> = (0..20)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            gate.wait();
+                            hub.lane_report("parent", build)
+                        })
+                    })
+                    .collect();
+                let results: Vec<_> = followers.into_iter().map(|f| f.join().unwrap()).collect();
+                assert!(results.iter().all(|r| Arc::ptr_eq(r, &results[0])));
+            });
+            assert_eq!(builds.load(Ordering::Relaxed), revision + 1);
+            let follow = StreamFollow {
+                lanes: Some("parent".into()),
+                files: None,
+            };
+            for kind in ["ready", "reset", "lanes"] {
+                let data = change_data(&hub, "cursor", &[kind], &follow);
+                let data: Value = serde_json::from_str(&data).unwrap();
+                assert_eq!(data["lanes"], json!({"session":"parent", "build":revision}));
+            }
+            hub.bump(&["lanes"]);
+        }
+        let parent = hub.lane_report("parent", build);
+        let other = hub.lane_report("other", build);
+        assert!(!Arc::ptr_eq(&parent, &other));
+        hub.bump(&["watch"]);
+        assert!(Arc::ptr_eq(&other, &hub.lane_report("other", build)));
+        hub.bump(&["tasks"]);
+        assert!(!Arc::ptr_eq(&other, &hub.lane_report("other", build)));
+        assert_eq!(builds.load(Ordering::Relaxed), 5);
+        std::fs::remove_dir_all(&home).ok();
+    }
+
+    #[test]
+    fn a_late_lane_report_cannot_replace_a_newer_revision() {
+        let home = std::env::temp_dir().join(format!("cv-stream-late-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (_scope, hub) = hub_in(&home);
+        let old = hub.lane_report("parent", |_| {
+            hub.bump(&["sessions"]);
+            hub.lane_report("parent", |_| json!("new"));
+            json!("old")
+        });
+        let current = hub.lane_report("parent", |_| panic!("newer rows must still be cached"));
+        assert_eq!(old.get(), r#""old""#);
+        assert_eq!(current.get(), r#""new""#);
+        std::fs::remove_dir_all(&home).ok();
     }
 
     #[test]
