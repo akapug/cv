@@ -432,16 +432,6 @@ where
         }
         reads.merge(&state.dependencies);
     }
-    // A primary that only grew during the pass (`FileId::admits`) still holds what it read;
-    // refusing that state restarted every pass over a live transcript from byte 0.
-    let continuation = continuation
-        .filter(|state| {
-            Some(state.head.version.as_str()) == version
-                && state.head.offset() == state.checkpoint.offset
-                && reads.fresh_or_grown(&mut crate::source::Probe::default())
-                && state.dependencies.fresh(&mut crate::source::Probe::default())
-        })
-        .and_then(|state| serde_json::to_string(&state).inspect_err(note).ok());
     // Only cache hits — empty results are cheap to recompute (a failed name/content check that never
     // read the file) and caching them would bloat the table with every non-transcript path.
     // Publish into this process (and mark for write-back) under one lock held only for the insert.
@@ -454,6 +444,16 @@ where
         if grown && !reads.fresh_or_grown(&mut probe) {
             return Ok(refs);
         }
+        // Decide the row and its checkpoint from the same observation. Two probes can
+        // straddle an append (new timestamps first, new length second), dropping the
+        // checkpoint but publishing the row and forcing the next scan back to byte zero.
+        let continuation = continuation
+            .filter(|state| {
+                Some(state.head.version.as_str()) == version
+                    && state.head.offset() == state.checkpoint.offset
+                    && state.dependencies.fresh(&mut probe)
+            })
+            .and_then(|state| serde_json::to_string(&state).inspect_err(note).ok());
         let mut entries = cache.entries.write().unwrap();
         if grown && entries.get(path).is_some_and(|entry| entry.size > size) {
             return Ok(refs);
