@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `cv index` reads a conversation's history once for all its Antigravity sub-agents, and keeps their spawn calls past 1,000 sub-agents.
 - Discovery keeps the resume point with its cached session when an append races a scan.
 - Linux readers invalidate cached transcripts and directory listings after rapid rewrites, even when file size and modification time stay unchanged.
 - Session stream followers share lane reports across browser tabs until the source changes or the report ages out.
