@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-- A saved session selector opens its file when discovery now spells the same file under another home: a linked or hard-linked `sessions` directory. `cv pack` skipped such hits as no longer on disk.
-- Linked Claude profiles share transcript scans, retain their tasks, skills and session selectors, and list each live registry once.
 - Discovery keeps the resume point with its cached session when an append races a scan.
 - Linux readers invalidate cached transcripts and directory listings after rapid rewrites, even when file size and modification time stay unchanged.
 - Session stream followers share lane reports across browser tabs until the source changes or the report ages out.
@@ -175,6 +173,8 @@
 - Antigravity decodes 1.0.x–1.5.13 direct steps, all seventeen native tool payloads, legacy ImageData attachments, non-permission interactions, and stripped SQLite step side columns.
 - Antigravity reads 1.5.13 raw conversation summaries, richer pbtxt annotations, settings-change models, and swarm board logs to recover killed workers' titles and summaries.
 - Tool classification, event hunk hashes, lane labels, and affordances cover Antigravity 1.0/1.5 and Pi v3 file paths, searches, questions, schedules, and background jobs.
+- A saved session selector opens its file when discovery now spells the same file under another home: a linked or hard-linked `sessions` directory. `cv pack` skipped such hits as no longer on disk.
+- Linked Claude profiles share transcript scans, retain their tasks, skills and session selectors, and list each live registry once.
 
 ## 0.19.3 — 2026-11-13 — parser termination and malformed-input recovery
 
