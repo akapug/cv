@@ -2216,7 +2216,7 @@ struct ProfileLinks {
     tasks: bool,
 }
 
-fn active_profile() -> Option<PathBuf> {
+pub(crate) fn active_profile() -> Option<PathBuf> {
     let dir = PathBuf::from(crate::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty())?);
     Some(expand_home(dir, crate::env::home_dir().as_deref()))
 }

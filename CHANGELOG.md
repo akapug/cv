@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A saved session selector opens its file when discovery now spells the same file under another home: a linked or hard-linked `sessions` directory. `cv pack` skipped such hits as no longer on disk.
 - Linked Claude profiles share transcript scans, retain their tasks, skills and session selectors, and list each live registry once.
 - Discovery keeps the resume point with its cached session when an append races a scan.
 - Linux readers invalidate cached transcripts and directory listings after rapid rewrites, even when file size and modification time stay unchanged.
