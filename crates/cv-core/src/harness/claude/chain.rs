@@ -1174,9 +1174,12 @@ mod tests {
         SEGMENT_SCANS.with(|n| n.set(0));
     }
 
+    #[cfg(feature = "sqlite")]
+    type SegmentAnswers = Vec<(Vec<RunSlice>, PathBuf)>;
+
     /// Every segment's slices and tip, as asked for and as decided from the files themselves.
     #[cfg(feature = "sqlite")]
-    fn answers(project: &Path, below: &Path) -> (Vec<(Vec<RunSlice>, PathBuf)>, Vec<(Vec<RunSlice>, PathBuf)>, usize) {
+    fn answers(project: &Path, below: &Path) -> (SegmentAnswers, SegmentAnswers, usize) {
         forget(project);
         let agents = project_agents(project, None).unwrap();
         let files: Vec<PathBuf> = agents.holders(below).iter().map(|dir| dir.join(below)).collect();
