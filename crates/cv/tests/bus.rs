@@ -262,10 +262,7 @@ fn antigravity_hook_delivers_mail_continues_on_direct_stop_and_backfills_turn_wa
     // under the live `m.harness` process (initially with `watch: None`, testing live backfill!).
     let conv_id = "aaaa1111-2222-3333-4444-555555555555";
     let app_dir = m.home.join(".gemini/antigravity-cli");
-    let logs_dir = app_dir
-        .join("brain")
-        .join(conv_id)
-        .join(".system_generated/logs");
+    let logs_dir = app_dir.join("brain").join(conv_id).join(".system_generated/logs");
     std::fs::create_dir_all(&logs_dir).unwrap();
     let tr_path = logs_dir.join("transcript.jsonl");
     std::fs::write(
@@ -325,11 +322,7 @@ fn antigravity_hook_delivers_mail_continues_on_direct_stop_and_backfills_turn_wa
             .write_all(payload.to_string().as_bytes())
             .unwrap();
         let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "stderr={}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice(&out.stdout).unwrap()
     };
 
@@ -403,10 +396,7 @@ fn antigravity_hook_delivers_mail_continues_on_direct_stop_and_backfills_turn_wa
     let agent_state = || -> Option<String> {
         let out = m.command(&["bus", "overview", "--json"]).output().unwrap();
         let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        v["agents"]
-            .as_array()?
-            .iter()
-            .find(|a| a["name"] == "agy-worker")?["state"]
+        v["agents"].as_array()?.iter().find(|a| a["name"] == "agy-worker")?["state"]
             .as_str()
             .map(str::to_owned)
     };

@@ -210,12 +210,7 @@ const SPECS: &[Spec] = &[
         name: HookName::Start,
         asynchronous: false,
     },
-    Spec {
-        event: "SessionStart",
-        matcher: Some("startup|resume"),
-        name: HookName::Hint,
-        asynchronous: false,
-    },
+    HINT,
     Spec {
         event: "SubagentStart",
         matcher: None,
@@ -362,7 +357,7 @@ fn bus_rule_path(harness: Harness, scope: Scope) -> Result<Option<PathBuf>> {
 }
 
 fn install_bus(harness: Harness, scope: Scope) -> Result<()> {
-    if harness == Harness::Antigravity {
+    if bus_needs(harness) == Some(BusNeeds::Inbox) {
         return install_settings_only(
             harness,
             scope,
@@ -411,19 +406,14 @@ fn remove_bus_rule(harness: Harness, scope: Scope) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-fn nudge_spec(harness: Harness) -> &'static Spec {
-    host(harness).and_then(|h| h.nudge).unwrap_or(&NUDGE)
-}
-
-fn specs(harness: Harness) -> Box<dyn Iterator<Item = &'static Spec>> {
-    if harness == Harness::Antigravity {
-        return Box::new(AGY_SPECS.iter());
-    }
-    let edit = host(harness).and_then(|h| h.edit);
-    Box::new(SPECS.iter().map(move |spec| match edit {
+fn specs(harness: Harness) -> impl Iterator<Item = &'static Spec> {
+    let host = host(harness);
+    let entries = host.as_ref().map_or(SPECS, |h| h.specs);
+    let edit = host.and_then(|h| h.edit);
+    entries.iter().map(move |spec| match edit {
         Some(edit) if spec.name == HookName::Edit => edit,
         _ => spec,
-    }))
+    })
 }
 
 // ───────────────────────────── settings file ─────────────────────────────
@@ -438,9 +428,13 @@ struct Host {
     project_dir: &'static str,
     /// The file the hook entries live in.
     settings: &'static str,
+    /// Standard entries, including this host's SessionStart hint.
+    specs: &'static [Spec],
+    /// Named top-level hooks return protojson (including an empty object on invalid input).
+    named_hooks: bool,
     /// The Edit hook's entry where it differs from [`SPECS`]'.
     edit: Option<&'static Spec>,
-    /// The Nudge hook's entry where it differs from [`NUDGE`].
+    /// The optional PreToolUse nudge, if additionalContext is supported.
     nudge: Option<&'static Spec>,
     /// A handler runs only once the harness's own config trusts it (Codex's `trusted_hash`).
     trust: bool,
@@ -473,8 +467,10 @@ fn host(h: Harness) -> Option<Host> {
             dir: ".claude",
             project_dir: ".claude",
             settings: "settings.json",
+            specs: SPECS,
+            named_hooks: false,
             edit: None,
-            nudge: None,
+            nudge: Some(&NUDGE),
             trust: false,
             policy: true,
             receipts: true,
@@ -487,6 +483,8 @@ fn host(h: Harness) -> Option<Host> {
             dir: ".codex",
             project_dir: ".codex",
             settings: "hooks.json",
+            specs: SPECS,
+            named_hooks: false,
             edit: Some(&CODEX_EDIT),
             nudge: Some(&CODEX_NUDGE),
             trust: true,
@@ -501,6 +499,8 @@ fn host(h: Harness) -> Option<Host> {
             dir: ".gemini/config",
             project_dir: ".agents",
             settings: "hooks.json",
+            specs: AGY_SPECS,
+            named_hooks: true,
             edit: None,
             nudge: None,
             trust: false,
@@ -815,14 +815,6 @@ fn agy_event_is_grouped(event: &str) -> bool {
     matches!(event, "PreToolUse" | "PostToolUse")
 }
 
-fn hint_spec(harness: Harness) -> &'static Spec {
-    if harness == Harness::Antigravity {
-        &AGY_SPECS[0]
-    } else {
-        &HINT
-    }
-}
-
 /// Strip every handler of ours from `settings`, dropping groups and events left empty.
 fn strip_ours(settings: &mut Value) {
     strip_where(settings, |_| true);
@@ -835,7 +827,7 @@ fn strip_where(settings: &mut Value, selected: impl Fn(HookName) -> bool) {
         for ev in SPECS
             .iter()
             .chain(RECEIPTS.iter())
-            .chain([&RETIRED, &HINT, &NUDGE, &BUS])
+            .chain([&RETIRED, &NUDGE, &BUS])
             .map(|s| s.event)
             .collect::<std::collections::BTreeSet<_>>()
         {
@@ -918,7 +910,7 @@ fn with_specs<'a>(
 ) -> Value {
     strip_where(&mut settings, strip);
     let obj = settings.as_object_mut().expect("settings is an object");
-    if harness == Harness::Antigravity {
+    if host(harness).is_some_and(|h| h.named_hooks) {
         for spec in add {
             let key = format!("cv-{}", spec.name.as_str());
             let named = obj.entry(key).or_insert_with(|| json!({"enabled": true}));
@@ -978,16 +970,7 @@ fn with_ours_opts(harness: Harness, settings: Value, exe: &str, include_hint: bo
         harness,
         settings,
         exe,
-        move |n| {
-            if harness == Harness::Antigravity {
-                matches!(n, HookName::Hint | HookName::Bus)
-            } else {
-                !matches!(
-                    n,
-                    HookName::Retired | HookName::Receipt | HookName::Nudge | HookName::Bus
-                )
-            }
-        },
+        |n| specs(harness).any(|s| s.name == n),
         specs(harness).filter(|s| include_hint || s.name != HookName::Hint),
     )
 }
@@ -1007,20 +990,20 @@ fn with_single_spec(harness: Harness, settings: Value, exe: &str, spec: &Spec) -
 }
 
 fn opt_in_specs(harness: Harness) -> Vec<(&'static Spec, &'static str)> {
-    if harness == Harness::Antigravity {
-        return Vec::new();
-    }
+    let Some(host) = host(harness) else { return Vec::new() };
     let mut out = Vec::new();
-    if host(harness).is_some_and(|h| h.retired_guard) {
+    if host.retired_guard {
         out.push((&RETIRED, "--retired"));
     }
-    if host(harness).is_some_and(|h| h.receipts) {
+    if host.receipts {
         for s in &RECEIPTS {
             out.push((s, "--receipts"));
         }
     }
-    out.push((nudge_spec(harness), "--nudge"));
-    if bus_needs(harness) == Some(BusNeeds::Hook) {
+    if let Some(nudge) = host.nudge {
+        out.push((nudge, "--nudge"));
+    }
+    if host.bus == BusNeeds::Hook {
         out.push((&BUS, "--bus"));
     }
     out
@@ -1098,19 +1081,16 @@ fn present(harness: Harness, settings: &Value) -> HashMap<(&'static str, Option<
 
 /// Count every handler of ours in `settings` (either `settings.hooks` or Antigravity top-level objects).
 fn total_ours_entries(settings: &Value) -> usize {
-    let in_hooks = settings
-        .get("hooks")
-        .and_then(Value::as_object)
-        .map_or(0, |hooks| {
-            hooks
-                .values()
-                .filter_map(Value::as_array)
-                .flatten()
-                .filter_map(|g| g.get("hooks").and_then(Value::as_array))
-                .flatten()
-                .filter(|h| ours(h).is_some())
-                .count()
-        });
+    let in_hooks = settings.get("hooks").and_then(Value::as_object).map_or(0, |hooks| {
+        hooks
+            .values()
+            .filter_map(Value::as_array)
+            .flatten()
+            .filter_map(|g| g.get("hooks").and_then(Value::as_array))
+            .flatten()
+            .filter(|h| ours(h).is_some())
+            .count()
+    });
     let in_top = settings.as_object().map_or(0, |top| {
         top.iter()
             .filter(|(k, _)| k.as_str() != "hooks")
@@ -1300,9 +1280,14 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
         } => {
             let harness = hook_harness(&harness)?;
             if hint || nudge {
-                if nudge && harness == Harness::Antigravity {
-                    bail!("`--nudge` uses PreToolUse `additionalContext`, which Antigravity does not expose");
-                }
+                let nudge_spec =
+                    if nudge {
+                        Some(host(harness).and_then(|h| h.nudge).context(
+                            "`--nudge` uses PreToolUse `additionalContext`, which Antigravity does not expose",
+                        )?)
+                    } else {
+                        None
+                    };
                 let mut labels = Vec::new();
                 if hint {
                     labels.push("the verb-map hint (SessionStart)");
@@ -1316,10 +1301,16 @@ pub(crate) fn cmd_hooks(cmd: HooksCmd) -> Result<()> {
                     scope,
                     |mut s, exe| {
                         if hint {
-                            s = with_single_spec(harness, s, exe, hint_spec(harness));
+                            s = with_specs(
+                                harness,
+                                s,
+                                exe,
+                                |n| n == HookName::Hint,
+                                specs(harness).filter(|s| s.name == HookName::Hint),
+                            );
                         }
-                        if nudge {
-                            s = with_single_spec(harness, s, exe, nudge_spec(harness));
+                        if let Some(spec) = nudge_spec {
+                            s = with_single_spec(harness, s, exe, spec);
                         }
                         s
                     },
@@ -1933,37 +1924,23 @@ fn handle_hook(name: HookName, harness: Option<String>) -> Result<()> {
         return Ok(());
     };
     let (wait, cap) = input_limits(name);
-    let payload = match read_frame(wait, cap) {
-        Some(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(v) if v.is_object() => v,
-            Ok(_) => {
-                if harness == Harness::Antigravity {
-                    println!("{{}}");
-                } else {
-                    invalid_frame(name, None);
-                }
-                return Ok(());
-            }
-            Err(e) => {
-                if harness == Harness::Antigravity {
-                    println!("{{}}");
-                } else {
-                    invalid_frame(name, Some(&e));
-                }
-                return Ok(());
-            }
-        },
-        None => {
-            if harness == Harness::Antigravity {
+    let named = host(harness).is_some_and(|h| h.named_hooks);
+    let frame = read_frame(wait, cap)
+        .map(|bytes| serde_json::from_slice::<Value>(&bytes))
+        .transpose();
+    let payload = match frame {
+        Ok(Some(v)) if v.is_object() => v,
+        other => {
+            if named {
                 println!("{{}}");
             } else {
-                invalid_frame(name, None);
+                invalid_frame(name, other.err().as_ref());
             }
             return Ok(());
         }
     };
     if name == HookName::Hint {
-        if harness == Harness::Antigravity {
+        if named {
             println!(
                 "{}",
                 json!({"injectSteps": [{"systemMessage": {"systemMessage": VERB_HINT}}]})
@@ -1974,15 +1951,17 @@ fn handle_hook(name: HookName, harness: Option<String>) -> Result<()> {
         return Ok(());
     }
     if name == HookName::Bus {
-        if harness == Harness::Antigravity {
-            if super::bus::hook_antigravity(&payload).is_err() {
-                println!("{{}}");
+        match bus_needs(harness) {
+            Some(BusNeeds::Inbox) => {
+                if super::bus::hook_antigravity(harness, &payload).is_err() {
+                    println!("{{}}");
+                }
             }
-            return Ok(());
-        }
-        // A note that cannot be written costs the agent a `--as`, never its command.
-        if bus_needs(harness) == Some(BusNeeds::Hook) {
-            let _ = super::bus::hook(&payload);
+            // A note that cannot be written costs the agent a `--as`, never its command.
+            Some(BusNeeds::Hook) => {
+                let _ = super::bus::hook(&payload);
+            }
+            Some(BusNeeds::Rule) | None => {}
         }
         return Ok(());
     }

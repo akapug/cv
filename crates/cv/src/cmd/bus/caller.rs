@@ -380,8 +380,7 @@ impl Caller {
             .or_else(|| cv_core::env::var_os("JETSKI_APP_DATA_DIR"))
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        if let Some((own, parent)) =
-            cv_core::harness::antigravity::locate_live_transcript(&id, app_override.as_deref())
+        if let Some((own, parent)) = cv_core::harness::antigravity::locate_live_transcript(&id, app_override.as_deref())
         {
             self.transcript = Some(own);
             if let Some((_, parent_transcript)) = parent {
@@ -578,16 +577,16 @@ impl Caller {
     fn watch(&self) -> Option<TurnWatch> {
         let known = self.known.as_ref()?;
         let transcript = self.transcript.clone()?;
+        let (harness, id) = self.session.as_deref()?.split_once(':')?;
+        let harness = Harness::parse(harness)?;
         if self.kind == Kind::Antigravity {
             let parent = known
                 .agent
                 .as_ref()
                 .zip(self.parent_transcript.clone())
                 .map(|(agent, parent_path)| (agent.clone(), parent_path));
-            return Some(TurnWatch::from_tail(Harness::Antigravity, transcript, parent));
+            return Some(TurnWatch::from_tail(harness, transcript, parent));
         }
-        let (harness, id) = self.session.as_deref()?.split_once(':')?;
-        let harness = Harness::parse(harness)?;
         let Some(agent) = &known.agent else {
             return Some(TurnWatch::from_now(harness, transcript, None));
         };
@@ -671,6 +670,7 @@ pub(crate) fn hook(payload: &serde_json::Value) -> Result<()> {
 /// Active `Joined` records for an Antigravity `conversation_id`, backfilling a missing `TurnWatch`
 /// in place so sessions that joined before `TurnWatch` support gain live turn tracking immediately.
 pub(crate) fn antigravity_joined_for_hook(
+    harness: Harness,
     conv_id: &str,
     transcript_hint: Option<&std::path::Path>,
 ) -> Result<Vec<Joined>> {
@@ -681,9 +681,12 @@ pub(crate) fn antigravity_joined_for_hook(
     if !bus.join("place.sock").exists() {
         return Ok(Vec::new());
     }
-    let target_session = format!("antigravity:{conv_id}");
+    let target_session = format!("{harness}:{conv_id}");
     let mut candidate_files: Vec<PathBuf> = Vec::new();
-    if let Some(agy) = ancestors().into_iter().find(|hop| hop.harness() == Some(Kind::Antigravity)) {
+    if let Some(agy) = ancestors()
+        .into_iter()
+        .find(|hop| hop.harness() == Some(Kind::Antigravity))
+    {
         if let Some(started) = cv_core::state::tables::proc_start_time_of(agy.pid) {
             let f = joined::file(&bus, agy.pid, started);
             if f.exists() {
@@ -717,13 +720,12 @@ pub(crate) fn antigravity_joined_for_hook(
                     .or_else(|| cv_core::env::var_os("JETSKI_APP_DATA_DIR"))
                     .filter(|v| !v.is_empty())
                     .map(PathBuf::from);
-                let located =
-                    cv_core::harness::antigravity::locate_live_transcript(conv_id, app_override.as_deref())
-                        .or_else(|| transcript_hint.filter(|p| p.is_file()).map(|p| (p.to_path_buf(), None)));
+                let located = cv_core::harness::antigravity::locate_live_transcript(conv_id, app_override.as_deref())
+                    .or_else(|| transcript_hint.filter(|p| p.is_file()).map(|p| (p.to_path_buf(), None)));
                 let (own, parent) = located?;
                 let sub_agent = parent.as_ref().map(|_| conv_id.to_owned());
                 let parent_pair = parent.map(|(_, p_path)| (conv_id.to_owned(), p_path));
-                Some((TurnWatch::from_tail(Harness::Antigravity, own, parent_pair), sub_agent))
+                Some((TurnWatch::from_tail(harness, own, parent_pair), sub_agent))
             });
             if let Some((watch, sub_agent)) = watch_info.clone() {
                 let updated = joined::change(&bus, &file, |all| {

@@ -1964,7 +1964,7 @@ mod tests;
 /// Antigravity's protojson hook result (`injectSteps` on `PreInvocation`/`SessionStart`,
 /// `{"decision":"continue","reason":...}` on `Stop` when direct mail or an open ask arrived),
 /// marking messages read only after stdout flushes. Prints `{}` when nothing needs injection.
-pub(crate) fn hook_antigravity(payload: &Value) -> Result<()> {
+pub(crate) fn hook_antigravity(harness: cv_core::Harness, payload: &Value) -> Result<()> {
     let emit_empty = || -> Result<()> {
         let mut out = std::io::stdout().lock();
         writeln!(out, "{{}}")?;
@@ -2003,7 +2003,7 @@ pub(crate) fn hook_antigravity(payload: &Value) -> Result<()> {
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(Path::new);
-    let entries = match caller::antigravity_joined_for_hook(conv_id, transcript_hint) {
+    let entries = match caller::antigravity_joined_for_hook(harness, conv_id, transcript_hint) {
         Ok(entries) if !entries.is_empty() => entries,
         _ => return emit_empty(),
     };
