@@ -160,7 +160,7 @@ pub(crate) fn is_append_only_log(path: &Path) -> bool {
 }
 fn file_id(metadata: &Metadata) -> Result<FileId> {
     anyhow::ensure!(metadata.is_file(), "JSON source is not a regular file");
-    FileId::of(metadata).context("JSON source has no modification time")
+    FileId::observed(metadata).context("JSON source has no modification time")
 }
 /// Bytes for one checked JSON read. Decoded buffers retain their original source identity.
 pub(crate) enum ReadInput<'a> {
@@ -221,9 +221,14 @@ impl JsonSource {
     ) -> Result<Self> {
         // Preserve symlink spelling so later retargeting changes the observed identity.
         let path = std::path::absolute(path).context("locating JSON source")?;
+        let capture = |metadata: &Metadata| {
+            file_id(metadata)?
+                .settled()
+                .context("JSON source timestamp did not settle")
+        };
         let (identity, prefix) = if is_append_only_log(&path) {
             let file = std::fs::File::open(&path).with_context(|| format!("reading JSON source {}", path.display()))?;
-            let identity = file_id(&file.metadata()?)?;
+            let identity = capture(&file.metadata()?)?;
             (
                 identity,
                 Some(Prefix::of(&file, identity.len).context("sampling JSON source")?),
@@ -231,7 +236,7 @@ impl JsonSource {
         } else {
             let metadata =
                 std::fs::metadata(&path).with_context(|| format!("reading JSON source {}", path.display()))?;
-            (file_id(&metadata)?, None)
+            (capture(&metadata)?, None)
         };
         Ok(Self(Arc::new(CapturedSource {
             path,
@@ -276,8 +281,11 @@ impl JsonSource {
         if *admitted == Some(*now) {
             return true;
         }
+        // A writer can still change the sampled bytes under a current-tick timestamp.
+        // Decide growth by content immediately, but only memoize a settled observation.
+        let cacheable = !now.current_tick();
         let holds = self.0.identity.admits(prefix, now, &self.0.path);
-        if holds {
+        if holds && cacheable {
             *admitted = Some(*now);
         }
         holds

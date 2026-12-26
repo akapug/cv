@@ -116,7 +116,51 @@ impl FileId {
         Self::of(&std::fs::metadata(path).ok()?)
     }
 
+    /// Capture before reading. On Linux, ext4 can stamp every change during one kernel
+    /// clock tick with exactly the same nanosecond ctime. Only a stamp still being issued
+    /// needs a barrier: once the tick ends, a subsequent write (even to a directory, or
+    /// outside both prefix samples) is distinguishable without opening the source.
     pub fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        Self::observed(metadata)?.settled()
+    }
+
+    pub(crate) fn settled(self) -> Option<Self> {
+        #[cfg(target_os = "linux")]
+        if self.current_tick() {
+            use std::time::{Duration, Instant};
+            let start = Instant::now();
+            while self.current_tick() {
+                // A stalled clock must not hang a reader or certify an ambiguous capture.
+                if start.elapsed() >= Duration::from_millis(50) {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_micros(250));
+            }
+        }
+        Some(self)
+    }
+
+    /// Linux can still issue this ctime for another change on the same inode.
+    pub(crate) fn current_tick(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let mut now = std::mem::MaybeUninit::uninit();
+            // SAFETY: the output points to a timespec, initialized on success.
+            let now = unsafe {
+                if libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, now.as_mut_ptr()) != 0 {
+                    return false;
+                }
+                now.assume_init()
+            };
+            i128::from(self.ctime_ns) == i128::from(now.tv_sec) * 1_000_000_000 + i128::from(now.tv_nsec)
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    /// An immediate comparison against an earlier capture need not wait. Do not use
+    /// this as a new baseline before [`Self::settled`] or a current-tick check.
+    pub(crate) fn observed(metadata: &std::fs::Metadata) -> Option<Self> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
@@ -199,7 +243,7 @@ impl Prefix {
     /// positioned, so the handle's own position never moves.
     pub fn of(file: &std::fs::File, len: u64) -> Option<Self> {
         use crate::harness::store::jsonl::ranges::read_exact_at;
-        let id = FileId::of(&file.metadata().ok()?)?;
+        let id = FileId::observed(&file.metadata().ok()?)?;
         if id.len < len {
             return None;
         }
@@ -1836,6 +1880,26 @@ mod tests {
 
     fn tuple(baseline: &Baseline) -> Option<(u64, u64)> {
         baseline.primary.map(|id| (id.len, id.mtime_ns))
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn immediate_restored_mtime_rewrite_outside_the_prefix_samples_changes_identity() {
+        use std::os::unix::fs::FileExt;
+        let world = crate::test_world("source-coarse-ctime");
+        let path = world.base.join("transcript");
+        let file = std::fs::File::create_new(&path).unwrap();
+        file.set_len(3 * SAMPLE_SPAN).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        let before = FileId::at(&path).unwrap();
+        let sample = Prefix::of(&file, before.len).unwrap();
+        file.write_all_at(b"x", SAMPLE_SPAN + 1).unwrap();
+        file.set_modified(modified).unwrap();
+        let after = FileId::at(&path).unwrap();
+        assert_eq!((before.len, before.mtime_ns), (after.len, after.mtime_ns));
+        assert!(sample.holds(&path));
+        assert_ne!(before, after);
+        assert!(!before.grew_into(&sample, &after, &path));
     }
 
     #[cfg(unix)]

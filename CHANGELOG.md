@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Linux readers invalidate cached transcripts and directory listings after rapid rewrites, even when file size and modification time stay unchanged.
 - Session stream followers share lane reports across browser tabs until the source changes or the report ages out.
 - The recorder checks compaction boundaries and summary warnings in one background pass and reuses results for unchanged transcripts.
 - Offline bus delivery skips foreign and refused operations once per link while preserving file order.
