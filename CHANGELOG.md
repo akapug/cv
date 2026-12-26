@@ -2,7 +2,6 @@
 
 ## Unreleased
 
-- `cv index` reads a conversation's history once for all its Antigravity sub-agents, and keeps their spawn calls past 1,000 sub-agents.
 - Discovery keeps the resume point with its cached session when an append races a scan.
 - Linux readers invalidate cached transcripts and directory listings after rapid rewrites, even when file size and modification time stay unchanged.
 - Session stream followers share lane reports across browser tabs until the source changes or the report ages out.
@@ -174,6 +173,7 @@
 - Antigravity decodes 1.0.x–1.5.13 direct steps, all seventeen native tool payloads, legacy ImageData attachments, non-permission interactions, and stripped SQLite step side columns.
 - Antigravity reads 1.5.13 raw conversation summaries, richer pbtxt annotations, settings-change models, and swarm board logs to recover killed workers' titles and summaries.
 - Tool classification, event hunk hashes, lane labels, and affordances cover Antigravity 1.0/1.5 and Pi v3 file paths, searches, questions, schedules, and background jobs.
+- `cv index` reads a conversation's history once for all its Antigravity sub-agents, and keeps their spawn calls past 1,000 sub-agents.
 
 ## 0.19.3 — 2026-11-13 — parser termination and malformed-input recovery
 
