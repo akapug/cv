@@ -1,6 +1,6 @@
 //! The operations a place has promised to deliver, on disk in the order it took them.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -39,11 +39,14 @@ pub(super) struct Spool {
     path: PathBuf,
     file: File,
     len: u64,
-    waiting: VecDeque<Entry>,
-    /// Decodable operations still waiting, including refused and foreign-hub requests.
-    op_ids: HashSet<String>,
-    /// Something in the file is not in `waiting`.
-    stale: bool,
+    /// Stable slots until the file is rewritten. A delivery leaves a hole.
+    waiting: Vec<Option<Entry>>,
+    delivered: usize,
+    /// Count copies because legacy files can repeat an ID, even across hubs.
+    op_ids: HashMap<String, usize>,
+    /// Built once per link, in file order. Only its front can be in flight.
+    db: Option<String>,
+    eligible: VecDeque<usize>,
     /// `file` has the name `path` by a rename that a power cut may still undo.
     unsettled: bool,
     /// Makes the names in a file's directory last. A test has it fail.
@@ -57,8 +60,11 @@ struct Entry {
     request: Result<Request, String>,
     /// The hub at hand would not have it, and there was no inbox to return it to.
     refused: Option<String>,
-    /// Legacy spools may already contain this operation again, later in the file.
-    repeated: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static INSPECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Entry {
@@ -78,8 +84,17 @@ impl Entry {
             line: line.to_vec(),
             request,
             refused: None,
-            repeated: false,
         }
+    }
+
+    fn eligible(&self, db: &str) -> bool {
+        #[cfg(test)]
+        INSPECTED.set(INSPECTED.get() + 1);
+        self.refused.is_none()
+            && self
+                .request
+                .as_ref()
+                .is_ok_and(|r| r.op.actor().is_some_and(|actor| actor.db == db))
     }
 
     /// Why it cannot go to `db`; `None` if it can.
@@ -118,11 +133,14 @@ impl Spool {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         let whole = whole_lines(&bytes);
-        let mut waiting: VecDeque<_> = whole.split_inclusive(|b| *b == b'\n').map(Entry::read).collect();
-        let mut op_ids = HashSet::new();
-        for entry in waiting.iter_mut().rev() {
+        let waiting: Vec<_> = whole
+            .split_inclusive(|b| *b == b'\n')
+            .map(|line| Some(Entry::read(line)))
+            .collect();
+        let mut op_ids = HashMap::new();
+        for entry in waiting.iter().flatten() {
             if let Ok(request) = &entry.request {
-                entry.repeated = !op_ids.insert(request.op_id.clone());
+                *op_ids.entry(request.op_id.clone()).or_default() += 1;
             }
         }
         Ok(Self {
@@ -131,7 +149,9 @@ impl Spool {
             len: whole.len() as u64,
             waiting,
             op_ids,
-            stale: false,
+            delivered: 0,
+            db: None,
+            eligible: VecDeque::new(),
             unsettled: false,
             sync_dir,
         })
@@ -140,7 +160,7 @@ impl Spool {
     /// Keep `request` for good before returning. One already kept is not kept twice.
     pub(super) fn keep(&mut self, mut request: Request) -> io::Result<()> {
         self.settle()?;
-        if self.op_ids.contains(&request.op_id) {
+        if self.op_ids.contains_key(&request.op_id) {
             return Ok(());
         }
         request.spooled = true;
@@ -160,35 +180,41 @@ impl Spool {
             return Err(error);
         }
         self.len = end;
-        self.op_ids.insert(request.op_id.clone());
-        self.waiting.push_back(Entry {
+        self.op_ids.insert(request.op_id.clone(), 1);
+        let entry = Entry {
             line,
             request: Ok(request),
             refused: None,
-            repeated: false,
-        });
+        };
+        if self.db.as_deref().is_some_and(|db| entry.eligible(db)) {
+            self.eligible.push_back(self.waiting.len());
+        }
+        self.waiting.push(Some(entry));
         Ok(())
     }
 
-    fn find(&self, op_id: &str) -> Option<usize> {
-        let is = |entry: &Entry| entry.request.as_ref().is_ok_and(|request| request.op_id == op_id);
-        self.waiting.iter().position(is)
-    }
-
-    /// The first operation that can go to `db`.
-    pub(super) fn next(&self, db: &str) -> Option<&Request> {
-        let entry = self.waiting.iter().find(|entry| entry.obstacle(Some(db)).is_none())?;
-        entry.request.as_ref().ok()
+    /// The first operation that can go to this hub. Repeated ticks only peek.
+    pub(super) fn next(&mut self, db: &str) -> Option<&Request> {
+        if self.db.as_deref() != Some(db) {
+            self.db = Some(db.to_owned());
+            self.eligible.clear();
+            for (at, slot) in self.waiting.iter().enumerate() {
+                if slot.as_ref().is_some_and(|entry| entry.eligible(db)) {
+                    self.eligible.push_back(at);
+                }
+            }
+        }
+        self.waiting[*self.eligible.front()?].as_ref()?.request.as_ref().ok()
     }
 
     pub(super) fn len(&self) -> usize {
-        self.waiting.len()
+        self.waiting.len() - self.delivered
     }
 
     /// What cannot go to `db`.
     pub(super) fn kept(&self, db: Option<&str>) -> impl Iterator<Item = Kept> + '_ {
         let db = db.map(str::to_owned);
-        self.waiting.iter().filter_map(move |entry| {
+        self.waiting.iter().flatten().filter_map(move |entry| {
             let why = entry.obstacle(db.as_deref())?;
             let request = entry.request.as_ref().ok();
             let said = request.and_then(|request| request.op.said());
@@ -206,44 +232,61 @@ impl Spool {
 
     /// A new link: what the hub refused before may be welcome now.
     pub(super) fn try_again(&mut self) {
-        self.waiting.iter_mut().for_each(|entry| entry.refused = None);
+        self.db = None;
+        self.eligible.clear();
+        self.waiting.iter_mut().flatten().for_each(|entry| entry.refused = None);
+    }
+
+    fn answered(&mut self, op_id: &str, db: &str) -> io::Result<usize> {
+        if self.next(db).is_none_or(|request| request.op_id != op_id) {
+            return Err(io::Error::other("answer does not match the pending spool operation"));
+        }
+        Ok(self.eligible.pop_front().expect("checked front"))
     }
 
     /// `op_id` has the answer of the hub that has `db`.
     pub(super) fn delivered(&mut self, op_id: &str, db: &str) -> io::Result<()> {
-        if let Some(at) = self.find(op_id) {
-            if !self.waiting.remove(at).expect("found entry").repeated {
-                self.op_ids.remove(op_id);
-            }
-            self.stale = true;
+        let at = self.answered(op_id, db)?;
+        self.waiting[at] = None;
+        self.delivered += 1;
+        let count = self.op_ids.get_mut(op_id).expect("indexed operation");
+        *count -= 1;
+        if *count == 0 {
+            self.op_ids.remove(op_id);
         }
-        self.tidy(db)
+        self.tidy()
     }
 
     /// The hub that has `db` refused `op_id`, and nobody there can be told.
     pub(super) fn refused(&mut self, op_id: &str, db: &str, why: String) -> io::Result<()> {
-        if let Some(at) = self.find(op_id) {
-            self.waiting[at].refused = Some(why);
-        }
-        self.tidy(db)
+        let at = self.answered(op_id, db)?;
+        self.waiting[at].as_mut().expect("pending entry").refused = Some(why);
+        self.tidy()
     }
 
     /// Take what was delivered out of the file, once, when nothing more can go to `db`.
-    fn tidy(&mut self, db: &str) -> io::Result<()> {
-        if !self.stale || self.next(db).is_some() {
+    fn tidy(&mut self) -> io::Result<()> {
+        if self.delivered == 0 || !self.eligible.is_empty() {
             return Ok(());
         }
-        if self.waiting.is_empty() {
+        if self.len() == 0 {
             self.file.set_len(0)?;
             self.len = 0;
         } else {
-            let lines: Vec<u8> = self.waiting.iter().flat_map(|entry| &entry.line).copied().collect();
+            let lines: Vec<u8> = self
+                .waiting
+                .iter()
+                .flatten()
+                .flat_map(|entry| &entry.line)
+                .copied()
+                .collect();
             // From the rename on this is the file, whatever fails after it.
             self.file = replace(&self.path, &lines)?;
             self.len = lines.len() as u64;
             self.unsettled = true;
         }
-        self.stale = false;
+        self.waiting.retain(Option::is_some);
+        self.delivered = 0;
         self.settle()
     }
 

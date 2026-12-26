@@ -616,23 +616,24 @@ impl State {
         if !open.greeted {
             return;
         }
-        let db = self.db.clone().unwrap_or_default();
-        if let Some(first) = self.spool.next(&db) {
-            if !self.waiting.values().any(|w| matches!(w.asker, Asker::Spool)) {
-                let mut first = first.clone();
-                // Taken, perhaps, before the place was given another name.
-                first.place.clone_from(&place.name);
-                first.home.clone_from(&place.home);
-                let number = self.enqueue(first, Asker::Spool);
-                self.send(number);
+        let db = self.db.as_deref().unwrap_or_default();
+        if let Some(first) = self.spool.next(db) {
+            if self.waiting.values().any(|w| matches!(w.asker, Asker::Spool)) {
+                return;
             }
+            let mut first = first.clone();
+            // Taken, perhaps, before the place was given another name.
+            first.place.clone_from(&place.name);
+            first.home.clone_from(&place.home);
+            let number = self.enqueue(first, Asker::Spool);
+            self.send(number);
             return;
         }
         if !open.up {
             open.up = true;
             self.fault = None;
             log(format_args!("place: linked to the hub, database {db}"));
-            for kept in self.spool.kept(Some(&db)) {
+            for kept in self.spool.kept(Some(db)) {
                 log(format_args!("place: kept, and not delivered: {kept:?}"));
             }
         }

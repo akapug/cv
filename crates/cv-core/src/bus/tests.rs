@@ -587,6 +587,45 @@ fn said(db: &str, body: &str) -> Request {
 }
 
 #[test]
+fn spool_inspects_a_foreign_prefix_once_per_link() {
+    let home = Home::new();
+    fs::create_dir(home.bus()).unwrap();
+    let mut file = File::create(spool::file(&home.bus())).unwrap();
+    for db in ["foreign", "here"] {
+        for i in 0..256 {
+            file.write_all(&Frame::Request(said(db, &i.to_string())).encode().unwrap())
+                .unwrap();
+        }
+    }
+    drop(file);
+    let mut spool = Spool::open(&home.bus()).unwrap();
+    spool::INSPECTED.set(0);
+    for i in 0..256 {
+        let request = spool.next("here").unwrap().clone();
+        assert_eq!(request.op.said().unwrap().1, i.to_string());
+        assert_eq!(spool.next("here").unwrap().op_id, request.op_id);
+        if i == 0 {
+            spool.refused(&request.op_id, "here", "later".into()).unwrap();
+            spool.keep(said("here", "tail")).unwrap();
+        } else {
+            spool.delivered(&request.op_id, "here").unwrap();
+        }
+    }
+    let tail = spool.next("here").unwrap().clone();
+    assert_eq!(tail.op.said().unwrap().1, "tail");
+    spool.delivered(&tail.op_id, "here").unwrap();
+    for _ in 0..256 {
+        assert!(spool.next("here").is_none());
+    }
+    assert_eq!(spool::INSPECTED.get(), 513);
+    assert_eq!(spool.len(), 257);
+    spool.try_again();
+    assert_eq!(spool.next("here").unwrap().op.said().unwrap().1, "0");
+    assert_eq!(spool.next("foreign").unwrap().op.said().unwrap().1, "0");
+    assert_eq!(spool::INSPECTED.get(), 513 + 2 * 257);
+}
+
+#[test]
 fn spool_indexes_pending_ids_across_reopen_refusal_and_delivery() {
     let home = Home::new();
     fs::create_dir(home.bus()).unwrap();
@@ -708,7 +747,7 @@ fn a_spool_keeps_what_cannot_go_and_forgets_what_went() {
     // The same from disk, byte for byte what was written. Only that a hub refused is asked again.
     spool.keep(said("h1", "e")).unwrap();
     drop(spool);
-    let spool = Spool::open(&home.bus()).unwrap();
+    let mut spool = Spool::open(&home.bus()).unwrap();
     assert_eq!(reasons(&spool).len(), 3);
     assert_eq!(spool.next("h1").unwrap().op.said().unwrap().1, "c");
     assert_eq!(spool.next("h2").unwrap().op.said().unwrap().1, "b");
