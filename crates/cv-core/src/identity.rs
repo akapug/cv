@@ -109,6 +109,23 @@ impl SessionKey {
 }
 
 impl SessionRef {
+    /// Accept a selector saved before discovery began spelling a linked projects root
+    /// under the default profile. Never match a different copy by native id alone.
+    pub(crate) fn matches_selector(&self, id: &str) -> bool {
+        if self.session_selector() == id {
+            return true;
+        }
+        if self.harness != Harness::Claude || SessionKey::split_selector(id).is_none_or(|(n, _)| n != self.id) {
+            return false;
+        }
+        let mut key = SessionKey::local(self);
+        let Some((profile, _)) = crate::harness::claude::linked_profile(&key.profile) else {
+            return false;
+        };
+        key.profile = profile;
+        key.selector() == id
+    }
+
     pub fn session_selector(&self) -> String {
         if self.path.to_string_lossy().ends_with(".pack.zst") && SessionKey::split_selector(&self.id).is_some() {
             return self.id.clone();

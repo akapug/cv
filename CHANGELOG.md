@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Linked Claude profiles share transcript scans, retain their tasks, skills and session selectors, and list each live registry once.
 - Discovery keeps the resume point with its cached session when an append races a scan.
 - Linux readers invalidate cached transcripts and directory listings after rapid rewrites, even when file size and modification time stay unchanged.
 - Session stream followers share lane reports across browser tabs until the source changes or the report ages out.
