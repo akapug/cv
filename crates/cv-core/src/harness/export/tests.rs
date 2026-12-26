@@ -552,16 +552,20 @@ fn native_archive_keeps_raw_value_acceptance_and_duplicate_precedence() {
 
 #[test]
 fn cached_export_discovery_preserves_the_callers_path_spelling() {
-    let relative_dir = PathBuf::from(format!("cv-export-path-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&relative_dir).unwrap();
-    let relative = relative_dir.join("conversations.json");
-    let absolute = std::env::current_dir().unwrap().join(&relative);
-    std::fs::write(&relative, r#"[{"uuid":"same","chat_messages":[]}]"#).unwrap();
+    let world = crate::test_world("export-path");
+    let archive = std::path::absolute(world.base.join("conversations.json")).unwrap();
+    std::fs::write(&archive, r#"[{"uuid":"same","chat_messages":[]}]"#).unwrap();
+    // Keep the checkout read-only and the process cwd unchanged. Both spellings must
+    // give the cache exactly the same key, including the parent components.
+    let cwd = std::env::current_dir().unwrap();
+    let root = cwd.ancestors().last().unwrap();
+    let mut relative: PathBuf = cwd.strip_prefix(root).unwrap().components().map(|_| "..").collect();
+    relative.push(archive.strip_prefix(root).unwrap());
+    let absolute = cwd.join(&relative);
     let first = discover_kind_in(Kind::Claude, vec![relative.clone()]);
     let second = discover_kind_in(Kind::Claude, vec![absolute.clone()]);
     assert_eq!(first[0].path, relative);
     assert_eq!(second[0].path, absolute);
-    std::fs::remove_dir_all(relative_dir).unwrap();
 }
 
 #[test]
