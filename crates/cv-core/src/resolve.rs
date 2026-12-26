@@ -169,9 +169,6 @@ pub fn fleet_agent(agent: &str, harness: Option<Harness>) -> Result<Option<Fleet
     if harness.is_some_and(|h| crate::workflow_store(h).is_none()) {
         return Ok(None);
     }
-    if let Some(found) = recorded_agent(agent, harness)? {
-        return Ok(Some(found));
-    }
     let qualified = crate::SessionKey::split_selector(agent);
     let selector = agent;
     let agent = qualified.map_or(agent, |(native, _)| native);
@@ -229,18 +226,26 @@ fn agent_under(parents: &[SessionRef], native: &str, selector: &str) -> Result<O
     Ok(None)
 }
 
-/// [`fleet_agent`] for a profile-qualified selector, from the parents the catalog already records
-/// for it: no store is searched. `None` for any other spelling, and when the recorded transcript is
-/// gone or is not that agent.
-pub(crate) fn recorded_agent(selector: &str, harness: Option<Harness>) -> Result<Option<FleetAgent>> {
+/// A search hit names the parent whose copy matched. A typed selector names only a profile:
+/// it must go through [`fleet_agent`] to see newer adoptions, even if the older file still exists.
+/// On a miss (including a moved parent), the caller falls back to normal resolution.
+pub fn recorded_agent(
+    selector: &str,
+    harness: Option<Harness>,
+    parent_id: &str,
+) -> Result<Option<(FoundSession, String)>> {
     let Some((native, _)) = crate::SessionKey::split_selector(selector) else {
         return Ok(None);
     };
-    let stem = format!("agent-{}", native.strip_prefix("agent-").unwrap_or(native));
-    let mut parents = crate::catalog::recorded_subagent_parents(&stem);
-    parents.retain(|p| harness.is_none_or(|h| p.harness == h) && p.path.exists());
+    let mut parents = crate::catalog::lookup(parent_id, harness);
+    parents.retain(|p| p.id == parent_id && p.path.is_file());
     parents.sort_by_key(|p| std::cmp::Reverse(p.updated_at.or(p.created_at)));
-    agent_under(&parents, native, selector)
+    let Some(found) = agent_under(&parents, native, selector)? else {
+        return Ok(None);
+    };
+    // A bare profile selector in the printed `show` command could reopen a different holder.
+    let pointer = format!("{}:{}/{native}", found.parent.harness, found.parent.session_selector());
+    Ok(crate::adapted(found).map(|source| (source, pointer)))
 }
 
 /// How a [`Target`] was reached, for the notes a front-end prints about it.

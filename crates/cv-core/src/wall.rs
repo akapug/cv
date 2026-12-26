@@ -174,7 +174,7 @@ pub fn share<T>(among: usize, f: impl FnOnce() -> T) -> T {
 }
 
 /// Run `f`, a search for the sources about to be read. When the wall passes during it, the note
-/// says the sources were not found in time, not that their reads were slow.
+/// says the search left no time to read, not that the reads were slow.
 pub fn search<T>(f: impl FnOnce() -> T) -> T {
     let before = passed();
     let value = f();
@@ -209,10 +209,7 @@ pub fn note() -> Option<String> {
                     _ => String::new(),
                 };
                 if bound.lost_in_search && cut.messages == 0 {
-                    return format!(
-                        "{} not found in time (the search for the sources took the bound)",
-                        cut.session
-                    );
+                    return format!("{}: the search left no time to read messages", cut.session);
                 }
                 format!("{} read to message {}{of}", cut.session, cut.messages)
             })
@@ -347,7 +344,11 @@ mod tests {
             note()
         });
         let note = note.unwrap();
-        assert!(note.contains("abcdefgh not found in time"), "{note}");
+        assert!(
+            note.contains("abcdefgh: the search left no time to read messages"),
+            "{note}"
+        );
+        assert!(!note.contains("not found"), "{note}");
         assert!(!note.contains("read to message"), "{note}");
     }
 

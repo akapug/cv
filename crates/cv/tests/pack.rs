@@ -151,7 +151,21 @@ fn pack_quotes_a_recalled_sub_agent() {
     assert!(out.contains("count the axolotl tanks"), "{out}\n{err}");
     let pointer = out.split("`cv show ").nth(1).and_then(|r| r.split(['`', ' ']).next());
     let selector = pointer.unwrap_or_else(|| panic!("no transcript pointer:\n{out}"));
-    w.cv_ok(&["--frozen", "show", selector.trim_matches('\'')]);
+    // A later adoption must not redirect the pack's pointer to a different transcript.
+    w.write_session("later", &[user_line("later", "l1", "2026-04-01T09:00:00Z", "resume")]);
+    w.write_agent(
+        "later",
+        "a0pack1",
+        &serde_json::json!({}),
+        &[user_line(
+            "later",
+            "l2",
+            "2026-04-01T09:01:00Z",
+            "a different continuation",
+        )],
+    );
+    let (shown, _) = w.cv_ok(&["--frozen", "show", selector.trim_matches('\'')]);
+    assert!(shown.contains("count the axolotl tanks"), "{selector}: {shown}");
     // The same store reached by another path has another hash; the agent is still the one there.
     w.cv_ok(&["--frozen", "show", &format!("agent-a0pack1@{}", "0".repeat(64))]);
 }

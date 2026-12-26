@@ -983,9 +983,6 @@ pub fn workflow_of(r: &SessionRef, run_id: &str) -> Option<Workflow> {
 /// When several files carry the same id (one session under two storage roots), the most recently
 /// updated one is returned.
 pub fn find(id: &str, harness: Option<Harness>) -> Result<Option<(SessionRef, Box<dyn Adapter>)>> {
-    if let Some(recorded) = resolve::recorded_agent(id, harness)? {
-        return Ok(adapted(recorded));
-    }
     match find_inner(id, harness)? {
         (Some(hit), _) => Ok(Some(hit)),
         // An unqualified probe-path miss escalates to the full scan (a session in one of the probe's documented
@@ -1012,9 +1009,6 @@ pub fn find(id: &str, harness: Option<Harness>) -> Result<Option<(SessionRef, Bo
 /// multi-second full scan on every such miss. Escalate yourself via [`find`] once every cheaper
 /// interpretation has failed.
 pub fn find_cheap(id: &str, harness: Option<Harness>) -> Result<Option<(SessionRef, Box<dyn Adapter>)>> {
-    if let Some(recorded) = resolve::recorded_agent(id, harness)? {
-        return Ok(adapted(recorded));
-    }
     match find_inner(id, harness)?.0 {
         Some(hit) => Ok(Some(hit)),
         None => find_subagent_session(id, harness),
@@ -1311,9 +1305,11 @@ mod copy_authority_tests {
         reset();
         {
             let _operation = source::read_scope();
-            for (selector, file) in selectors.iter().zip(&files) {
-                assert_eq!(&resolve::target(selector, claude).unwrap().session.path, file);
-                assert_eq!(&find(selector, claude).unwrap().unwrap().0.path, file);
+            for (i, (selector, file)) in selectors.iter().zip(&files).enumerate() {
+                let ((session, _), _) = resolve::recorded_agent(selector, claude, &format!("parent-{i}"))
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(&session.path, file);
             }
         }
         assert_eq!(
@@ -1321,6 +1317,16 @@ mod copy_authority_tests {
             (0, 0),
             "(searches, discoveries) with every transcript where recorded"
         );
+
+        {
+            let _operation = source::read_scope();
+            for (selector, file) in selectors.iter().zip(&files) {
+                assert_eq!(&resolve::target(selector, claude).unwrap().session.path, file);
+                assert_eq!(&find(selector, claude).unwrap().unwrap().0.path, file);
+                assert_eq!(&find_cheap(selector, claude).unwrap().unwrap().0.path, file);
+            }
+        }
+        assert_eq!(counts().1, 1, "typed selectors share one discovery of the dirty store");
 
         for file in &files {
             std::fs::remove_file(file).unwrap();
@@ -1359,6 +1365,19 @@ mod copy_authority_tests {
         assert_eq!(resolve::target(&selector, claude).unwrap().session.path, files[1]);
         std::fs::remove_file(&files[1]).unwrap();
         assert_eq!(resolve::target(&selector, claude).unwrap().session.path, files[0]);
+
+        // The selector names the profile, not the parent. Adoption can leave the old copy in place.
+        let adopted = msg("adopted", "2026-03-01T00:00:00Z");
+        world.write_session("adopted", std::slice::from_ref(&adopted));
+        let latest = world.write_agent("adopted", "abc0000001", &serde_json::json!({}), &[adopted]);
+        cv_testkit::settle(&world.home);
+        assert_eq!(resolve::target(&selector, claude).unwrap().session.path, latest);
+        assert_eq!(find(&selector, claude).unwrap().unwrap().0.path, latest);
+        assert_eq!(find_cheap(&selector, claude).unwrap().unwrap().0.path, latest);
+        let ((hit, _), pointer) = resolve::recorded_agent(&selector, claude, "older").unwrap().unwrap();
+        assert_eq!(hit.path, files[0]);
+        assert_eq!(resolve::target(&pointer, None).unwrap().session.path, files[0]);
+        assert!(resolve::recorded_agent(&selector, claude, "old").unwrap().is_none());
     }
 
     #[test]

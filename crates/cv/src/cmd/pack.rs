@@ -133,27 +133,9 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
                 }
                 let (hits, collapsed) = recall_allowed(query, limit, all, Some(&allowed))?;
                 collapsed_copies = collapsed;
-                let matched = !hits.is_empty();
-                let count = hits.len();
-                for (i, (hit, found)) in find_hits(hits).into_iter().enumerate() {
-                    let source = found.and_then(|(session, adapter)| {
-                        read_hit(count - i, &hit, || {
-                            let selector = Some(session.session_selector());
-                            build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
-                        })
-                    });
-                    match source {
-                        Ok(source) => sources.push(source),
-                        Err(error) => {
-                            eprintln!("cv pack: skipping {} ({}): {error:#}", short_id(&hit.id), hit.harness)
-                        }
-                    }
-                }
-                if matched && sources.is_empty() {
-                    bail!(
-                        "recall matched sessions but none could be read back from disk (stale index? run `cv index`)"
-                    );
-                }
+                sources = read_hits(hits, query, excerpt_bytes, redact, |_, session| {
+                    Some(session.session_selector())
+                })?;
             } else {
                 let mut terms = query_tokens(query);
                 if terms.is_empty() {
@@ -339,23 +321,9 @@ fn pack(args: PackArgs<'_>) -> Result<()> {
         // Search still selects candidates for the original task-only form.
         let (hits, collapsed) = recall(query, limit, all)?;
         collapsed_copies = collapsed;
-        let matched = !hits.is_empty();
-        let count = hits.len();
-        for (i, (hit, found)) in find_hits(hits).into_iter().enumerate() {
-            let source = found.and_then(|(session, adapter)| {
-                read_hit(count - i, &hit, || {
-                    let selector = hit.session_key.as_ref().map(|key| format!("{}:{key}", session.harness));
-                    build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
-                })
-            });
-            match source {
-                Ok(source) => sources.push(source),
-                Err(error) => eprintln!("cv pack: skipping {} ({}): {error:#}", short_id(&hit.id), hit.harness),
-            }
-        }
-        if matched && sources.is_empty() {
-            bail!("recall matched sessions but none could be read back from disk (stale index? run `cv index`)");
-        }
+        sources = read_hits(hits, query, excerpt_bytes, redact, |hit, session| {
+            hit.session_key.as_ref().map(|key| format!("{}:{key}", session.harness))
+        })?;
     }
     let mut task_display = task.to_string();
     let bundle = if review {
@@ -880,7 +848,7 @@ struct PackSource {
     stored: Option<String>,
 }
 
-type FoundHit = Result<(cv_core::SessionRef, Box<dyn cv_core::Adapter>)>;
+type FoundHit = Result<(cv_core::FoundSession, Option<String>)>;
 
 /// Every hit's transcript, found before any is read: the time left is then shared among the reads
 /// alone.
@@ -898,22 +866,69 @@ fn find_hits(hits: Vec<cv_search::Hit>) -> Vec<(cv_search::Hit, FoundHit)> {
 fn resolve_hit(hit: &cv_search::Hit) -> FoundHit {
     if let Some(session) = &hit.session {
         if let Some(adapter) = cv_core::custody::backing_for(session)? {
-            return Ok((session.clone(), adapter));
+            return Ok(((session.clone(), adapter), None));
         }
         let adapter = cv_core::harness::for_harness(session.harness)
             .with_context(|| format!("no adapter for {}", session.harness))?;
-        return Ok((session.clone(), adapter));
+        return Ok(((session.clone(), adapter), None));
     }
-    // The door `cv show` reads through: what it opens, a pack reads.
     let key = hit.session_key.as_deref().unwrap_or(&hit.id);
-    crate::cmd::distill::resolve_source_quiet(key, Harness::parse(&hit.harness)).map_err(|error| {
-        match error.downcast_ref::<cv_core::resolve::ResolveError>() {
-            Some(cv_core::resolve::ResolveError::NotFound(_)) => {
-                error.context(format!("session {} no longer on disk", short_id(&hit.id)))
-            }
-            _ => error,
+    let harness = Harness::parse(&hit.harness);
+    if let Some(parent) = hit.parent_id.as_deref() {
+        if let Some((source, pointer)) = cv_core::resolve::recorded_agent(key, harness, parent)? {
+            return Ok((source, Some(pointer)));
         }
+    }
+    use cv_core::resolve::ResolveError;
+    match crate::cmd::distill::resolve_source_quiet(key, harness) {
+        Ok(source) => Ok((source, None)),
+        Err(error) if matches!(ResolveError::of(&error), Some(ResolveError::NotFound(_))) => {
+            Err(error.context(format!("session {} no longer on disk", short_id(&hit.id))))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Keep lookup errors in rank order, but reserve time only for hits we can read.
+fn read_shares<T>(
+    hits: Vec<(cv_search::Hit, Result<T>)>,
+) -> impl Iterator<Item = (cv_search::Hit, Result<(usize, T)>)> {
+    let mut remaining = hits.iter().filter(|(_, found)| found.is_ok()).count();
+    hits.into_iter().map(move |(hit, found)| {
+        let share = found.map(|source| {
+            let among = remaining;
+            remaining -= 1;
+            (among, source)
+        });
+        (hit, share)
     })
+}
+
+fn read_hits(
+    hits: Vec<cv_search::Hit>,
+    query: &str,
+    excerpt_bytes: usize,
+    redact: bool,
+    selector: impl Fn(&cv_search::Hit, &cv_core::SessionRef) -> Option<String>,
+) -> Result<Vec<PackSource>> {
+    let matched = !hits.is_empty();
+    let mut sources = Vec::new();
+    for (hit, found) in read_shares(find_hits(hits)) {
+        let source = found.and_then(|(among, ((session, adapter), pointer))| {
+            read_hit(among, &hit, || {
+                let selector = pointer.or_else(|| selector(&hit, &session));
+                build_source(session, adapter.as_ref(), query, excerpt_bytes, selector, redact)
+            })
+        });
+        match source {
+            Ok(source) => sources.push(source),
+            Err(error) => eprintln!("cv pack: skipping {} ({}): {error:#}", short_id(&hit.id), hit.harness),
+        }
+    }
+    if matched && sources.is_empty() {
+        bail!("recall matched sessions but none could be read back from disk (stale index? run `cv index`)");
+    }
+    Ok(sources)
 }
 
 /// Read one recalled hit within its share of the time left, `among` the hits still to read. A
@@ -2480,6 +2495,18 @@ mod tests {
             more_agents: None,
             session: None,
         }
+    }
+
+    #[test]
+    fn failed_lookups_leave_the_whole_wall_for_the_only_read() {
+        let mut shares = read_shares(vec![
+            (hit("a", ""), Err(anyhow::anyhow!("missing a"))),
+            (hit("b", ""), Ok("b")),
+            (hit("c", ""), Err(anyhow::anyhow!("missing c"))),
+        ]);
+        assert_eq!(shares.next().unwrap().1.unwrap_err().to_string(), "missing a");
+        assert_eq!(shares.next().unwrap().1.unwrap(), (1, "b"));
+        assert_eq!(shares.next().unwrap().1.unwrap_err().to_string(), "missing c");
     }
 
     #[test]
