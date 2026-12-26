@@ -414,21 +414,59 @@ pub fn newest_compaction_laundering(
     adapter: &dyn crate::harness::Adapter,
     session: &crate::SessionRef,
 ) -> anyhow::Result<Vec<CompactionLaundering>> {
-    let resolver = crate::lazy::Resolver::new(Some(session.path.clone()));
-    let mut sensor = integrity::Laundering::default();
-    adapter.try_stream(
-        session,
-        &crate::Demand::FACTS.with_spans(),
-        &mut crate::stream::TryFnSink::new(|m: Message| {
-            if off_thread(&m, Some(&session.id)) {
+    let mut scan = CompactionScan::new(session, None);
+    adapter.try_stream(session, &crate::Demand::FACTS.with_spans(), &mut scan)?;
+    scan.finish()
+}
+
+/// The hook also needs boundary positions, including on branches the integrity sensor
+/// skips. Borrow each message for the sensor before moving it into the boundary sink.
+pub(crate) struct CompactionScan<'a> {
+    session: &'a str,
+    resolver: crate::lazy::Resolver,
+    sensor: anyhow::Result<integrity::Laundering>,
+    boundaries: Option<&'a mut CompactionSink>,
+    pub(crate) reads: crate::source::ReadSet,
+}
+
+impl<'a> CompactionScan<'a> {
+    pub(crate) fn new(session: &'a crate::SessionRef, boundaries: Option<&'a mut CompactionSink>) -> Self {
+        Self {
+            session: &session.id,
+            resolver: crate::lazy::Resolver::new(Some(session.path.clone())),
+            sensor: Ok(Default::default()),
+            boundaries,
+            reads: Default::default(),
+        }
+    }
+
+    pub(crate) fn finish(self) -> anyhow::Result<Vec<CompactionLaundering>> {
+        Ok(self.sensor?.finish_newest(Some(self.session)))
+    }
+}
+
+impl MessageSink for CompactionScan<'_> {
+    fn dependency(&mut self, path: &std::path::Path) {
+        if self.boundaries.is_some() {
+            self.reads.record(path);
+        }
+    }
+
+    fn message(&mut self, m: Message) -> Flow {
+        if let Ok(sensor) = &mut self.sensor {
+            if off_thread(&m, Some(self.session)) {
                 sensor.skip_message();
-            } else {
-                sensor.observe(&m, &resolver)?;
+            } else if let Err(error) = sensor.observe(&m, &self.resolver) {
+                // A failed lazy read invalidates the warning, but the hook can still
+                // offer a complete boundary count if the transcript stream succeeds.
+                self.sensor = Err(error);
+                if self.boundaries.is_none() {
+                    return Flow::Stop;
+                }
             }
-            Ok(Flow::Continue)
-        }),
-    )?;
-    Ok(sensor.finish_newest(Some(&session.id)))
+        }
+        self.boundaries.as_mut().map_or(Flow::Continue, |sink| sink.message(m))
+    }
 }
 
 fn has_extra_bool(m: &Message, key: &str) -> bool {

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- The recorder checks compaction boundaries and summary warnings in one background pass and reuses results for unchanged transcripts.
 - Offline bus delivery skips foreign and refused operations once per link while preserving file order.
 - Lane hooks record process details and endpoints without reading sibling runs.
 - `cv lanes` reads each nested Codex agent once and counts unfinished descendants throughout the forest.
